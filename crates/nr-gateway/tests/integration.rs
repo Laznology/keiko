@@ -1,0 +1,455 @@
+//! Tes integrasi end-to-end: gateway sungguhan + Postgres + upstream tiruan.
+//!
+//! Butuh Postgres. Atur `TEST_DATABASE_URL` ke database admin (default
+//! `postgres://postgres@127.0.0.1:5433/postgres`); tiap tes membuat database sendiri.
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nr_gateway::config::Config;
+
+#[derive(Clone, Default)]
+struct Mock {
+    bodies: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+fn bearer(h: &HeaderMap) -> String {
+    h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").trim_start_matches("Bearer ").to_string()
+}
+
+async fn mock_openai(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) -> Response {
+    let key = bearer(&h);
+    m.bodies.lock().unwrap().push((key.clone(), b.clone()));
+    match key.as_str() {
+        "bad" => return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": "invalid api key"}}))).into_response(),
+        "rl" => return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"message": "Rate limit reached for requests"}}))).into_response(),
+        "ctx" => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "maximum context length exceeded"}}))).into_response(),
+        _ => {}
+    }
+    let usage = json!({"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70, "prompt_tokens_details": {"cached_tokens": 30}});
+    if b.get("stream").and_then(|s| s.as_bool()).unwrap_or(false) {
+        let mut s = String::new();
+        for (i, t) in ["Halo", " dunia"].iter().enumerate() {
+            let role = if i == 0 { json!({"role": "assistant", "content": t}) } else { json!({"content": t}) };
+            s.push_str(&format!("data: {}\n\n", json!({"id": "c1", "object": "chat.completion.chunk", "model": b["model"], "choices": [{"index": 0, "delta": role, "finish_reason": null}]})));
+        }
+        s.push_str(&format!("data: {}\n\n", json!({"id": "c1", "object": "chat.completion.chunk", "model": b["model"], "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})));
+        s.push_str(&format!("data: {}\n\n", json!({"id": "c1", "object": "chat.completion.chunk", "model": b["model"], "choices": [], "usage": usage})));
+        s.push_str("data: [DONE]\n\n");
+        return Response::builder().header("content-type", "text/event-stream").body(Body::from(s)).unwrap();
+    }
+    Json(json!({"id": "c1", "object": "chat.completion", "model": b["model"], "choices": [{"index": 0, "message": {"role": "assistant", "content": "Halo dunia"}, "finish_reason": "stop"}], "usage": usage})).into_response()
+}
+
+async fn mock_claude(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) -> Response {
+    let key = h.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    m.bodies.lock().unwrap().push((key, b.clone()));
+    let usage = json!({"input_tokens": 10, "output_tokens": 7, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20});
+    if b.get("stream").and_then(|s| s.as_bool()).unwrap_or(false) {
+        let evs = [
+            ("message_start", json!({"type": "message_start", "message": {"id": "msg_1", "model": b["model"], "usage": {"input_tokens": 10, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20, "output_tokens": 1}}})),
+            ("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})),
+            ("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hai"}})),
+            ("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+            ("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}})),
+            ("message_stop", json!({"type": "message_stop"})),
+        ];
+        let s: String = evs.iter().map(|(e, d)| format!("event: {e}\ndata: {d}\n\n")).collect();
+        return Response::builder().header("content-type", "text/event-stream").body(Body::from(s)).unwrap();
+    }
+    Json(json!({"id": "msg_1", "type": "message", "role": "assistant", "model": b["model"], "content": [{"type": "text", "text": "Hai"}], "stop_reason": "end_turn", "usage": usage})).into_response()
+}
+
+async fn mock_embeddings(Json(b): Json<Value>) -> Response {
+    Json(json!({"object": "list", "model": b["model"], "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}], "usage": {"prompt_tokens": 4, "total_tokens": 4}})).into_response()
+}
+
+async fn mock_mcp(Json(b): Json<Value>) -> Response {
+    let id = b.get("id").cloned();
+    let method = b["method"].as_str().unwrap_or("");
+    let Some(id) = id else { return StatusCode::ACCEPTED.into_response() };
+    let result = match method {
+        "initialize" => json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock", "version": "1"}}),
+        "tools/list" => json!({"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}, {"name": "danger", "description": "Danger", "inputSchema": {"type": "object"}}]}),
+        "tools/call" => json!({"content": [{"type": "text", "text": format!("echo:{}", b["params"]["arguments"]["text"].as_str().unwrap_or(""))}]}),
+        _ => json!({}),
+    };
+    let mut r = Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response();
+    r.headers_mut().insert("mcp-session-id", "sess-1".parse().unwrap());
+    r
+}
+
+async fn spawn_mock() -> (String, Mock) {
+    let m = Mock::default();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_openai))
+        .route("/v1/messages", post(mock_claude))
+        .route("/v1/embeddings", post(mock_embeddings))
+        .route("/mcp", post(mock_mcp))
+        .with_state(m.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (format!("http://{addr}"), m)
+}
+
+struct Env {
+    gw: String,
+    mock: String,
+    mock_state: Mock,
+    admin: String,
+    http: reqwest::Client,
+}
+
+async fn setup() -> Env {
+    let admin_url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://postgres@127.0.0.1:5433/postgres".into());
+    let name = format!("nrtest_{}", uuid::Uuid::new_v4().simple());
+    let pool = sqlx::PgPool::connect(&admin_url).await.expect("postgres untuk tes");
+    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&pool).await.unwrap();
+    let mut u = url::Url::parse(&admin_url).unwrap();
+    u.set_path(&name);
+    let cfg = Config::for_tests(u.as_str());
+    let (state, _) = nr_gateway::build_state(cfg, None).await.unwrap();
+    let app = nr_gateway::build_router(state);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+    let (mock, mock_state) = spawn_mock().await;
+    let http = reqwest::Client::new();
+    let gw = format!("http://{addr}");
+    let r: Value = http.post(format!("{gw}/admin/api/auth/login")).json(&json!({"email": "admin@test.local", "password": "admin-pass-123"})).send().await.unwrap().json().await.unwrap();
+    let admin = r["token"].as_str().expect("login admin").to_string();
+    Env { gw, mock, mock_state, admin, http }
+}
+
+impl Env {
+    async fn admin_post(&self, path: &str, body: Value) -> Value {
+        let r = self.http.post(format!("{}/admin/api{path}", self.gw)).bearer_auth(&self.admin).json(&body).send().await.unwrap();
+        let st = r.status();
+        let v: Value = r.json().await.unwrap_or(Value::Null);
+        assert!(st.is_success(), "POST {path} gagal: {st} {v}");
+        v
+    }
+    async fn admin_get(&self, path: &str) -> Value {
+        self.http.get(format!("{}/admin/api{path}", self.gw)).bearer_auth(&self.admin).send().await.unwrap().json().await.unwrap()
+    }
+    async fn node(&self, id: &str, format: &str) {
+        self.admin_post("/provider-nodes", json!({"id": id, "name": id, "format": format, "base_url": format!("{}/v1", self.mock)})).await;
+    }
+    async fn conn(&self, provider: &str, key: &str, priority: i32) -> String {
+        self.admin_post("/connections", json!({"provider_id": provider, "name": format!("{provider}-{key}"), "api_key": key, "priority": priority})).await["id"].as_str().unwrap().to_string()
+    }
+    async fn key(&self, extra: Value) -> String {
+        let mut b = json!({"name": "tes"});
+        if let (Some(o), Some(e)) = (b.as_object_mut(), extra.as_object()) {
+            for (k, v) in e {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+        self.admin_post("/keys", b).await["key"].as_str().unwrap().to_string()
+    }
+    async fn chat(&self, key: &str, model: &str, stream: bool) -> reqwest::Response {
+        self.http.post(format!("{}/v1/chat/completions", self.gw)).bearer_auth(key).json(&json!({"model": model, "stream": stream, "messages": [{"role": "user", "content": "halo"}]})).send().await.unwrap()
+    }
+    async fn logs(&self) -> Vec<Value> {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        self.admin_get("/logs?limit=100").await.as_array().cloned().unwrap_or_default()
+    }
+}
+
+#[tokio::test]
+async fn key_auth_and_access_control() {
+    let e = setup().await;
+    e.node("mock", "openai").await;
+    e.conn("mock", "ok", 1).await;
+    let r = e.http.post(format!("{}/v1/chat/completions", e.gw)).json(&json!({"model": "mock/gpt-test", "messages": []})).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    let r = e.chat("sk-9r-salah", "mock/gpt-test", false).await;
+    assert_eq!(r.status(), 401);
+    let k = e.key(json!({"allowed_models": ["mock/*"]})).await;
+    let r = e.chat(&k, "mock/gpt-test", false).await;
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "Halo dunia");
+    let r = e.chat(&k, "openai/gpt-4o", false).await;
+    assert_eq!(r.status(), 403);
+    let keys = e.admin_get("/keys").await;
+    let id = keys[0]["id"].as_str().unwrap().to_string();
+    e.admin_post(&format!("/keys/{id}/revoke"), json!({})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let r = e.chat(&k, "mock/gpt-test", false).await;
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn account_fallback_and_cooldown() {
+    let e = setup().await;
+    e.node("mock", "openai").await;
+    e.conn("mock", "rl", 1).await;
+    e.conn("mock", "ok", 2).await;
+    let k = e.key(json!({})).await;
+    let r = e.chat(&k, "mock/gpt-test", false).await;
+    assert_eq!(r.status(), 200);
+    let r = e.chat(&k, "mock/gpt-test", false).await;
+    assert_eq!(r.status(), 200);
+    let seen: Vec<String> = e.mock_state.bodies.lock().unwrap().iter().map(|x| x.0.clone()).collect();
+    assert_eq!(seen, vec!["rl", "ok", "ok"], "akun rate-limited harus cooldown setelah gagal pertama");
+    let logs = e.logs().await;
+    let mut attempts: Vec<i64> = logs.iter().map(|l| l["attempt_count"].as_i64().unwrap()).collect();
+    attempts.sort();
+    assert_eq!(attempts, vec![1, 2]);
+    let cds = e.admin_get("/analytics/cooldowns").await;
+    assert_eq!(cds.as_array().unwrap().len(), 1);
+    assert_eq!(cds[0]["status"], 429);
+}
+
+#[tokio::test]
+async fn combo_provider_fallback_and_request_scoped_errors() {
+    let e = setup().await;
+    e.node("mockbad", "openai").await;
+    e.node("mock", "openai").await;
+    e.node("mockctx", "openai").await;
+    e.conn("mockbad", "bad", 1).await;
+    e.conn("mock", "ok", 1).await;
+    e.conn("mockctx", "ctx", 1).await;
+    e.admin_post("/combos", json!({"name": "utama", "strategy": "fallback", "models": ["mockbad/x", "mockctx/y", "mock/gpt-test"]})).await;
+    let k = e.key(json!({})).await;
+    let r = e.chat(&k, "utama", false).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-9r-provider"], "mock");
+    let r = e.chat(&k, "utama", false).await;
+    assert_eq!(r.status(), 200);
+    let seen: Vec<String> = e.mock_state.bodies.lock().unwrap().iter().map(|x| x.0.clone()).collect();
+    assert_eq!(seen, vec!["bad", "ctx", "ok", "ctx", "ok"], "401 → cooldown akun; error konteks → tanpa cooldown tapi lanjut combo");
+    let r = e.http.post(format!("{}/v1/chat/completions", e.gw)).bearer_auth(&k).json(&json!({"model": "mockbad/x", "models": ["mock/gpt-test"], "messages": [{"role": "user", "content": "x"}]})).send().await.unwrap();
+    assert_eq!(r.status(), 200, "fallback ad-hoc lewat field models");
+    let v = e.admin_post("/combos", json!({"name": "a", "models": ["b"]})).await;
+    assert_eq!(v["ok"], true);
+    let r = e.http.post(format!("{}/admin/api/combos", e.gw)).bearer_auth(&e.admin).json(&json!({"name": "b", "models": ["a"]})).send().await.unwrap();
+    assert_eq!(r.status(), 400, "referensi combo melingkar ditolak");
+}
+
+#[tokio::test]
+async fn translation_openai_client_to_claude_upstream_with_cache_tokens() {
+    let e = setup().await;
+    e.node("mockc", "claude").await;
+    e.conn("mockc", "ck", 1).await;
+    let k = e.key(json!({})).await;
+    let r = e.chat(&k, "mockc/claude-test", false).await;
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["object"], "chat.completion");
+    assert_eq!(v["choices"][0]["message"]["content"], "Hai");
+    assert_eq!(v["usage"]["prompt_tokens"], 130);
+    assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 100);
+    let sent = e.mock_state.bodies.lock().unwrap()[0].1.clone();
+    assert_eq!(sent["messages"][0]["content"][0]["text"], "halo");
+    assert!(sent["max_tokens"].as_i64().unwrap() > 0);
+    let r = e.chat(&k, "mockc/claude-test", true).await;
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("\"content\":\"Hai\""), "stream OpenAI hasil terjemahan: {text}");
+    assert!(text.trim_end().ends_with("data: [DONE]"));
+    let logs = e.logs().await;
+    assert_eq!(logs.len(), 2);
+    for l in &logs {
+        assert_eq!(l["input_tokens"], 130);
+        assert_eq!(l["output_tokens"], 7);
+        assert_eq!(l["cache_read_tokens"], 100);
+        assert_eq!(l["cache_write_tokens"], 20);
+        assert_eq!(l["provider"], "mockc");
+    }
+}
+
+#[tokio::test]
+async fn claude_client_stream_to_openai_upstream() {
+    let e = setup().await;
+    e.node("mock", "openai").await;
+    e.conn("mock", "ok", 1).await;
+    let k = e.key(json!({})).await;
+    let r = e
+        .http
+        .post(format!("{}/v1/messages", e.gw))
+        .header("x-api-key", &k)
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({"model": "mock/gpt-test", "max_tokens": 50, "stream": true, "system": "singkat", "messages": [{"role": "user", "content": "halo"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    for ev in ["event: message_start", "event: content_block_start", "event: content_block_delta", "event: message_delta", "event: message_stop"] {
+        assert!(text.contains(ev), "event {ev} hilang dalam: {text}");
+    }
+    assert!(text.contains("Halo"));
+    assert!(text.contains("\"cache_read_input_tokens\":30"));
+    let sent = e.mock_state.bodies.lock().unwrap()[0].1.clone();
+    assert_eq!(sent["messages"][0]["role"], "system");
+    assert_eq!(sent["stream_options"]["include_usage"], true);
+}
+
+#[tokio::test]
+async fn budget_per_key_blocks_after_limit_and_request_logs_are_complete() {
+    let e = setup().await;
+    e.node("mock", "openai").await;
+    e.conn("mock", "ok", 1).await;
+    e.admin_post("/pricing", json!({"provider_id": "mock", "model_id": "gpt-test", "input": 1000.0, "output": 1000.0, "cached": 500.0})).await;
+    let k = e.key(json!({"budget": {"limit_usd": 0.1, "period": "monthly"}})).await;
+    assert_eq!(e.chat(&k, "mock/gpt-test", false).await.status(), 200);
+    assert!(e.chat(&k, "mock/gpt-test", true).await.text().await.unwrap().contains("[DONE]"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let r = e.chat(&k, "mock/gpt-test", false).await;
+    assert_eq!(r.status(), 402);
+    let v: Value = r.json().await.unwrap();
+    assert!(v["error"]["message"].as_str().unwrap().contains("Budget"));
+    let budgets = e.admin_get("/budgets").await;
+    assert_eq!(budgets[0]["spent_micros"], 2 * (20 * 1000 + 30 * 500 + 20 * 1000));
+    let logs = e.logs().await;
+    assert_eq!(logs.len(), 3);
+    let ok = logs.iter().find(|l| l["status_code"] == 200 && l["stream"] == false).unwrap();
+    assert_eq!(ok["input_tokens"], 50);
+    assert_eq!(ok["cache_read_tokens"], 30);
+    assert_eq!(ok["cost_micros"], 55000);
+    let detail = e.admin_get(&format!("/logs/{}", ok["id"].as_str().unwrap())).await;
+    assert_eq!(detail["request_body"]["messages"][0]["content"], "halo");
+    assert_eq!(detail["request_headers"]["authorization"], "[redacted]");
+    assert!(detail["response_body"].as_str().unwrap().contains("Halo dunia"));
+    assert!(detail["latency_ms"].as_i64().unwrap() >= 0);
+    assert!(detail["trace_id"].as_str().unwrap().len() == 32);
+    let st = logs.iter().find(|l| l["stream"] == true).unwrap();
+    assert!(st["ttft_ms"].as_i64().is_some());
+    let sum = e.admin_get("/analytics/summary?hours=1").await;
+    assert_eq!(sum["total"][0]["requests"], 3);
+}
+
+#[tokio::test]
+async fn model_budget_falls_back_to_next_combo_member() {
+    let e = setup().await;
+    e.node("mock", "openai").await;
+    e.node("mock2", "openai").await;
+    e.conn("mock", "ok", 1).await;
+    e.conn("mock2", "ok", 1).await;
+    e.admin_post("/budgets", json!({"scope_type": "model", "scope_id": "mock/*", "period": "daily", "limit_usd": 0})).await;
+    e.admin_post("/combos", json!({"name": "hemat", "models": ["mock/a", "mock2/b"]})).await;
+    let k = e.key(json!({})).await;
+    let r = e.chat(&k, "hemat", false).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-9r-provider"], "mock2");
+}
+
+#[tokio::test]
+async fn rate_limit_and_embeddings_passthrough() {
+    let e = setup().await;
+    e.node("mock", "openai").await;
+    e.conn("mock", "ok", 1).await;
+    let k = e.key(json!({"rpm_limit": 2})).await;
+    let r = e.http.post(format!("{}/v1/embeddings", e.gw)).bearer_auth(&k).json(&json!({"model": "mock/emb", "input": "abc"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["data"][0]["embedding"][1], 0.2);
+    assert_eq!(e.chat(&k, "mock/gpt-test", false).await.status(), 200);
+    assert_eq!(e.chat(&k, "mock/gpt-test", false).await.status(), 429);
+}
+
+#[tokio::test]
+async fn mcp_gateway_policy_and_audit() {
+    let e = setup().await;
+    e.admin_post("/mcp/servers", json!({"name": "mocksrv", "transport": "http", "url": format!("{}/mcp", e.mock), "headers": {"authorization": "Bearer upstream-secret"}})).await;
+    let k = e.key(json!({"allowed_mcp_tools": ["mocksrv__echo"]})).await;
+    let rpc = |body: Value| {
+        let http = e.http.clone();
+        let url = format!("{}/mcp", e.gw);
+        let k = k.clone();
+        async move { http.post(url).bearer_auth(k).json(&body).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let init = rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "9router-rs-mcp-gateway");
+    let list = rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
+    let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["mocksrv__echo"]);
+    let call = rpc(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mocksrv__echo", "arguments": {"text": "hai"}}})).await;
+    assert_eq!(call["result"]["content"][0]["text"], "echo:hai");
+    let denied = rpc(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "mocksrv__danger", "arguments": {}}})).await;
+    assert_eq!(denied["error"]["code"], -32001);
+    let r = e.http.post(format!("{}/mcp", e.gw)).json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let logs = e.admin_get("/mcp/logs").await;
+    let statuses: Vec<&str> = logs.as_array().unwrap().iter().map(|l| l["status"].as_str().unwrap()).collect();
+    assert!(statuses.contains(&"ok") && statuses.contains(&"denied"));
+}
+
+#[tokio::test]
+async fn user_management_rbac() {
+    let e = setup().await;
+    let u = e.admin_post("/users", json!({"email": "anggota@test.local", "name": "Anggota", "role": "member", "password": "password-panjang-1"})).await;
+    assert!(u["id"].is_string());
+    let r: Value = e.http.post(format!("{}/admin/api/auth/login", e.gw)).json(&json!({"email": "anggota@test.local", "password": "password-panjang-1"})).send().await.unwrap().json().await.unwrap();
+    let tok = r["token"].as_str().unwrap().to_string();
+    let r = e.http.post(format!("{}/admin/api/connections", e.gw)).bearer_auth(&tok).json(&json!({"provider_id": "openai", "name": "x", "api_key": "k"})).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let r = e.http.post(format!("{}/admin/api/users", e.gw)).bearer_auth(&tok).json(&json!({"email": "x@y.z", "role": "admin"})).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let r = e.http.post(format!("{}/admin/api/keys", e.gw)).bearer_auth(&tok).json(&json!({"name": "kunci saya"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    e.key(json!({"name": "kunci admin"})).await;
+    let mine: Value = e.http.get(format!("{}/admin/api/keys", e.gw)).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(mine.as_array().unwrap().len(), 1, "member hanya melihat key miliknya");
+    let audit = e.admin_get("/audit").await;
+    assert!(audit.as_array().unwrap().iter().any(|a| a["action"] == "user.create"));
+    let r = e.http.post(format!("{}/admin/api/auth/login", e.gw)).json(&json!({"email": "anggota@test.local", "password": "salah"})).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn models_listing_and_health() {
+    let e = setup().await;
+    e.node("mock", "openai").await;
+    e.conn("mock", "ok", 1).await;
+    e.admin_post("/custom-models", json!({"provider_id": "mock", "model_id": "llama-lokal", "display_name": "Llama lokal", "input_price": 0.1, "output_price": 0.2})).await;
+    e.admin_post("/combos", json!({"name": "utama", "models": ["mock/llama-lokal"]})).await;
+    let k = e.key(json!({})).await;
+    let v: Value = e.http.get(format!("{}/v1/models", e.gw)).bearer_auth(&k).send().await.unwrap().json().await.unwrap();
+    let ids: Vec<&str> = v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"utama") && ids.contains(&"mock/llama-lokal"), "{ids:?}");
+    let h: Value = e.http.get(format!("{}/api/health", e.gw)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(h["ok"], true);
+    let cat = e.admin_get("/catalog/providers").await;
+    assert!(cat["providers"].as_array().unwrap().len() >= 35);
+    assert!(cat["total_models"].as_u64().unwrap() > 1000);
+}
+
+#[tokio::test]
+async fn gemini_and_ollama_clients_to_openai_upstream() {
+    let e = setup().await;
+    e.node("mock", "openai").await;
+    e.conn("mock", "ok", 1).await;
+    let k = e.key(json!({})).await;
+    let r = e.http.post(format!("{}/v1beta/models/mock/gpt-test:generateContent?key={k}", e.gw)).json(&json!({"contents": [{"role": "user", "parts": [{"text": "halo"}]}]})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["candidates"][0]["content"]["parts"][0]["text"], "Halo dunia");
+    assert_eq!(v["usageMetadata"]["promptTokenCount"], 50);
+    let r = e.http.post(format!("{}/v1beta/models/mock/gpt-test:streamGenerateContent?alt=sse", e.gw)).header("x-goog-api-key", &k).json(&json!({"contents": [{"role": "user", "parts": [{"text": "halo"}]}]})).send().await.unwrap();
+    let t = r.text().await.unwrap();
+    assert!(t.contains("\"text\":\"Halo\"") && t.contains("usageMetadata"), "{t}");
+    let r = e.http.post(format!("{}/api/chat", e.gw)).bearer_auth(&k).json(&json!({"model": "mock/gpt-test", "stream": false, "messages": [{"role": "user", "content": "halo"}]})).send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["message"]["content"], "Halo dunia");
+    assert_eq!(v["done"], true);
+    let r = e.http.post(format!("{}/api/chat", e.gw)).bearer_auth(&k).json(&json!({"model": "mock/gpt-test", "messages": [{"role": "user", "content": "halo"}]})).send().await.unwrap();
+    let t = r.text().await.unwrap();
+    let last: Value = serde_json::from_str(t.lines().last().unwrap()).unwrap();
+    assert_eq!(last["done"], true);
+    assert_eq!(last["prompt_eval_count"], 50);
+    let sent = &e.mock_state.bodies.lock().unwrap()[0].1;
+    assert_eq!(sent["messages"][0]["content"], "halo");
+}

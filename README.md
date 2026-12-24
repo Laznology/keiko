@@ -1,0 +1,77 @@
+# 9router-rs
+
+Implementasi ulang [9router](https://github.com/decolua/9router) dengan gateway **Rust (Tokio + Axum)**, dashboard **Next.js 16 + shadcn/ui**, dan **PostgreSQL**. Satu endpoint kompatibel OpenAI, Anthropic, Gemini dan Ollama yang merutekan request ke banyak provider, dengan fallback otomatis, budget per virtual key, manajemen pengguna, MCP gateway, tracing OpenTelemetry dan log lengkap per request.
+
+## Isi monorepo
+
+| Path | Isi |
+|---|---|
+| `crates/nr-core` | Logika murni tanpa I/O: katalog provider, resolusi model, translator format, akuntansi token, harga, aturan cooldown, strategi combo, penghemat token RTK |
+| `crates/nr-gateway` | Server HTTP: pipeline routing, executor upstream, budget, virtual key, RBAC, log request, OTEL, Prometheus, MCP gateway, API admin |
+| `crates/nr-gateway/migrations` | Skema PostgreSQL (dijalankan otomatis saat start) |
+| `crates/nr-gateway/tests` | Tes integrasi end-to-end (gateway + Postgres + upstream tiruan) |
+| `catalog/` | 151 provider dan 1.613 model, plus tabel harga, diekstrak statis dari registry 9router |
+| `dashboard/` | Konsol Next.js (shadcn/ui, design token CSS) |
+| `docs/ARSITEKTUR.md` | Arsitektur dan pemetaan fitur lama/baru ke kode |
+| `scripts/` | Ekstraktor katalog dan skrip tes |
+
+## Menjalankan dengan Docker Compose
+
+```bash
+cp .env.example .env
+docker compose up -d --build
+docker compose --profile observability up -d jaeger
+```
+
+- Gateway: `http://localhost:20128` (API `/v1`, MCP `/mcp`, metrik `/metrics`, health `/api/health`)
+- Dashboard: `http://localhost:3000`
+- Jaeger (opsional): `http://localhost:16686`, lalu isi `OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318` di `.env`
+
+Login pertama memakai `INITIAL_ADMIN_EMAIL` dan `INITIAL_PASSWORD`, dan dashboard meminta password diganti. Ganti `JWT_SECRET`, `NR_MASTER_KEY` dan `API_KEY_SECRET` dengan nilai acak (`openssl rand -hex 32`) sebelum produksi. `NR_MASTER_KEY` mengenkripsi kredensial provider dan MCP; kehilangan nilai ini berarti kredensial tersimpan tidak bisa dibaca lagi.
+
+## Menjalankan dari source
+
+Kebutuhan: Rust 1.80+, Node 22+, PostgreSQL 14+.
+
+```bash
+export DATABASE_URL=postgres://postgres:postgres@localhost:5432/ninerouter
+cargo run --release -p nr-gateway
+
+cd dashboard
+npm ci
+GATEWAY_URL=http://localhost:20128 npm run dev
+```
+
+## Contoh pemakaian
+
+```bash
+curl http://localhost:20128/v1/chat/completions \
+  -H "Authorization: Bearer sk-9r-..." \
+  -H "Content-Type: application/json" \
+  -d '{"model":"anthropic/claude-sonnet-4-6","messages":[{"role":"user","content":"Halo"}]}'
+```
+
+Nilai `model` bisa `provider/model`, alias, nama combo, atau nama model saja (provider ditebak dari awalan seperti di 9router). Field tambahan `models: [...]` di body memberi fallback ad-hoc gaya OpenRouter.
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:20128/v1", api_key="sk-9r-...")
+```
+
+Klien Anthropic, Google GenAI, LiteLLM, LangChain, Claude Code dan Codex cukup diarahkan ke base URL gateway; cuplikan lengkap ada di halaman **Integrations** dashboard.
+
+## Tes
+
+```bash
+TEST_DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres ./scripts/test.sh
+```
+
+Tes integrasi membuat database sementara per tes, menjalankan gateway sungguhan dan upstream tiruan (OpenAI, Anthropic, embeddings, server MCP). Rincian cakupan dan hal yang belum diuji ada di `docs/ARSITEKTUR.md`.
+
+## Konvensi kode
+
+Kode tidak memakai komentar biasa; dokumentasi hanya lewat RustDoc (`///`, `//!`) dan JSDoc (`/** */`). Berkas yang dibuat otomatis oleh tool (`Cargo.lock`, `next-env.d.ts`, `package-lock.json`) dibiarkan apa adanya.
+
+## Lisensi
+
+MIT. Lihat `LICENSE` dan `NOTICE.md` untuk atribusi ke 9router.

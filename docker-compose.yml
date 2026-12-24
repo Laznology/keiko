@@ -1,0 +1,53 @@
+name: ninerouter-rs
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ninerouter
+      POSTGRES_PASSWORD: ninerouter
+      POSTGRES_DB: ninerouter
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ninerouter"]
+      interval: 5s
+      retries: 20
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://ninerouter:ninerouter@postgres:5432/ninerouter
+    ports:
+      - "127.0.0.1:20128:20128"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  dashboard:
+    build:
+      context: ./dashboard
+    environment:
+      GATEWAY_URL: http://gateway:20128
+      NR_COOKIE_SECURE: "false"
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - gateway
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    profiles: ["observability"]
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4318:4318"
+
+volumes:
+  pgdata:

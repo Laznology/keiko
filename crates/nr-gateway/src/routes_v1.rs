@@ -1,0 +1,312 @@
+//! Route API kompatibel: OpenAI (`/v1/*`), Anthropic (`/v1/messages`), Gemini
+//! (`/v1beta/*`), Ollama (`/api/chat`), plus passthrough embeddings, gambar dan TTS.
+
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Path, RawQuery, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::time::Instant;
+use tracing::Instrument;
+
+use nr_core::translate::Format;
+use nr_core::usage::{estimate_tokens, Usage};
+
+use crate::auth::{authenticate_key, extract_api_key};
+use crate::logs::redact_headers;
+use crate::pipeline::{self, attempt_all, error_response, expand, finalize, ReqCtx};
+use crate::state::AppState;
+
+fn client_ip(headers: &HeaderMap, peer: &SocketAddr) -> String {
+    if peer.ip().is_loopback() {
+        if let Some(f) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()) {
+            return f.trim().to_string();
+        }
+    }
+    peer.ip().to_string()
+}
+
+fn new_span(endpoint: &str, op: &str) -> tracing::Span {
+    tracing::info_span!(
+        "gen_ai.request",
+        otel.name = %format!("{op} {endpoint}"),
+        otel.kind = "server",
+        gen_ai.operation.name = %op,
+        gen_ai.system = tracing::field::Empty,
+        gen_ai.request.model = tracing::field::Empty,
+        gen_ai.response.model = tracing::field::Empty,
+        gen_ai.usage.input_tokens = tracing::field::Empty,
+        gen_ai.usage.output_tokens = tracing::field::Empty,
+        gen_ai.usage.cache_read_tokens = tracing::field::Empty,
+        gen_ai.usage.cache_write_tokens = tracing::field::Empty,
+        nr.cost_usd = tracing::field::Empty,
+        nr.key_id = tracing::field::Empty,
+        http.response.status_code = tracing::field::Empty,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn make_ctx(state: &AppState, headers: &HeaderMap, peer: &SocketAddr, query: Option<&str>, endpoint: &str, fmt: Format, raw: Bytes, op: &str) -> Result<ReqCtx, Response> {
+    let span = new_span(endpoint, op);
+    let trace_id = crate::telemetry::link_parent(&span, headers);
+    let mut ctx = ReqCtx {
+        key: None,
+        trace_id,
+        endpoint: endpoint.to_string(),
+        client_format: fmt,
+        client_ip: Some(client_ip(headers, peer)),
+        user_agent: headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
+        headers_json: redact_headers(headers),
+        raw_body: raw,
+        token_saver: headers.get("x-9router-token-saver").and_then(|v| v.to_str().ok()).map(|v| !v.eq_ignore_ascii_case("off")).unwrap_or(true),
+        start: Instant::now(),
+        span,
+        passthrough_path: None,
+    };
+    match authenticate_key(state, extract_api_key(headers, query)).await {
+        Ok(k) => {
+            if let Some(k) = &k {
+                ctx.span.record("nr.key_id", tracing::field::display(k.id));
+            }
+            ctx.key = k;
+            Ok(ctx)
+        }
+        Err(e) => {
+            metrics::counter!("nr_auth_failures_total").increment(1);
+            Err(error_response(&ctx, 401, e.message()))
+        }
+    }
+}
+
+fn parse_json(ctx: &ReqCtx) -> Result<Value, Response> {
+    serde_json::from_slice::<Value>(&ctx.raw_body).map_err(|e| error_response(ctx, 400, &format!("body JSON tidak valid: {e}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_chat(state: AppState, headers: HeaderMap, peer: SocketAddr, query: Option<String>, endpoint: &str, fmt: Format, raw: Bytes, model_override: Option<String>, force_stream: Option<bool>) -> Response {
+    let ctx = match make_ctx(&state, &headers, &peer, query.as_deref(), endpoint, fmt.clone(), raw, "chat").await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let body = match parse_json(&ctx) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let stream = force_stream.unwrap_or_else(|| body.get("stream").and_then(|s| s.as_bool()).unwrap_or(fmt == Format::Ollama));
+    let span = ctx.span.clone();
+    pipeline::chat(state, ctx, body, model_override, stream).instrument(span).await
+}
+
+pub async fn chat_completions(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, RawQuery(q): RawQuery, headers: HeaderMap, raw: Bytes) -> Response {
+    run_chat(s, headers, peer, q, "/v1/chat/completions", Format::Openai, raw, None, None).await
+}
+
+pub async fn messages(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, RawQuery(q): RawQuery, headers: HeaderMap, raw: Bytes) -> Response {
+    run_chat(s, headers, peer, q, "/v1/messages", Format::Claude, raw, None, None).await
+}
+
+pub async fn responses(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, RawQuery(q): RawQuery, headers: HeaderMap, raw: Bytes) -> Response {
+    run_chat(s, headers, peer, q, "/v1/responses", Format::OpenaiResponses, raw, None, None).await
+}
+
+pub async fn ollama_chat(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, RawQuery(q): RawQuery, headers: HeaderMap, raw: Bytes) -> Response {
+    run_chat(s, headers, peer, q, "/api/chat", Format::Ollama, raw, None, None).await
+}
+
+/// `POST /v1beta/models/{model}:generateContent|streamGenerateContent`.
+pub async fn gemini(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(rest): Path<String>, RawQuery(q): RawQuery, headers: HeaderMap, raw: Bytes) -> Response {
+    let (model, action) = rest.rsplit_once(':').unwrap_or((rest.as_str(), "generateContent"));
+    match action {
+        "generateContent" => run_chat(s, headers, peer, q, "/v1beta/generateContent", Format::Gemini, raw, Some(model.to_string()), Some(false)).await,
+        "streamGenerateContent" => run_chat(s, headers, peer, q, "/v1beta/streamGenerateContent", Format::Gemini, raw, Some(model.to_string()), Some(true)).await,
+        "countTokens" => {
+            let v: Value = serde_json::from_slice(&raw).unwrap_or(json!({}));
+            Json(json!({"totalTokens": estimate_tokens(&v)})).into_response()
+        }
+        other => (StatusCode::NOT_FOUND, Json(json!({"error": {"code": 404, "message": format!("action {other} tidak didukung")}}))).into_response(),
+    }
+}
+
+/// `POST /v1/messages/count_tokens` (estimasi ±4 karakter per token).
+pub async fn count_tokens(State(s): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if let Err(e) = authenticate_key(&s, extract_api_key(&headers, None)).await {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"type": "error", "error": {"type": "authentication_error", "message": e.message()}}))).into_response();
+    }
+    let mut b = body.clone();
+    if let Some(o) = b.as_object_mut() {
+        o.remove("model");
+    }
+    Json(json!({"input_tokens": estimate_tokens(&b)})).into_response()
+}
+
+/// Daftar model yang bisa dipakai (koneksi aktif + combo + alias + model kustom).
+pub fn model_ids(state: &AppState, key: Option<&crate::auth::VirtualKey>) -> Vec<(String, String)> {
+    let rt = state.rt();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for c in rt.combos.keys() {
+        out.push((c.clone(), "combo".into()));
+    }
+    for a in rt.aliases.keys() {
+        out.push((a.clone(), "alias".into()));
+    }
+    let all = rt.settings.model_list_mode == "all";
+    for p in rt.catalog.providers() {
+        let connected = rt.connections.contains_key(&p.id) || p.auth_type == "none" && p.custom;
+        if !(connected || all) || !p.is_supported() {
+            continue;
+        }
+        let prefix = p.alias.clone().unwrap_or_else(|| p.id.clone());
+        for m in p.models.iter().filter(|m| m.kind == "llm" || m.kind.is_empty() || m.kind == "embedding") {
+            if rt.disabled.contains(&(p.id.clone(), m.id.clone())) {
+                continue;
+            }
+            out.push((format!("{prefix}/{}", m.id), p.id.clone()));
+        }
+    }
+    if let Some(k) = key {
+        out.retain(|(id, owner)| k.allows_model(id, Some(owner), id.split_once('/').map(|x| x.1)));
+    }
+    out
+}
+
+pub async fn list_models(State(s): State<AppState>, RawQuery(q): RawQuery, headers: HeaderMap) -> Response {
+    let key = match authenticate_key(&s, extract_api_key(&headers, q.as_deref())).await {
+        Ok(k) => k,
+        Err(e) => return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": e.message()}}))).into_response(),
+    };
+    let data: Vec<Value> = model_ids(&s, key.as_deref()).into_iter().map(|(id, owner)| json!({"id": id, "object": "model", "created": 0, "owned_by": owner})).collect();
+    Json(json!({"object": "list", "data": data})).into_response()
+}
+
+pub async fn get_model(State(s): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    let key = match authenticate_key(&s, extract_api_key(&headers, None)).await {
+        Ok(k) => k,
+        Err(e) => return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": e.message()}}))).into_response(),
+    };
+    match model_ids(&s, key.as_deref()).into_iter().find(|(m, _)| *m == id) {
+        Some((id, owner)) => Json(json!({"id": id, "object": "model", "created": 0, "owned_by": owner})).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(nr_core::errors::openai_error(404, "model tidak ditemukan"))).into_response(),
+    }
+}
+
+pub async fn gemini_models(State(s): State<AppState>, RawQuery(q): RawQuery, headers: HeaderMap) -> Response {
+    let key = match authenticate_key(&s, extract_api_key(&headers, q.as_deref())).await {
+        Ok(k) => k,
+        Err(e) => return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"code": 401, "message": e.message()}}))).into_response(),
+    };
+    let models: Vec<Value> = model_ids(&s, key.as_deref()).into_iter().map(|(id, _)| json!({"name": format!("models/{id}"), "displayName": id, "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]})).collect();
+    Json(json!({"models": models})).into_response()
+}
+
+pub async fn ollama_tags(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let key = authenticate_key(&s, extract_api_key(&headers, None)).await.ok().flatten();
+    let models: Vec<Value> = model_ids(&s, key.as_deref()).into_iter().map(|(id, _)| json!({"name": id, "model": id, "modified_at": "1970-01-01T00:00:00Z", "size": 0, "digest": "", "details": {"format": "remote"}})).collect();
+    Json(json!({"models": models})).into_response()
+}
+
+async fn passthrough(state: AppState, headers: HeaderMap, peer: SocketAddr, endpoint: &str, path: &str, raw: Bytes) -> Response {
+    let mut ctx = match make_ctx(&state, &headers, &peer, None, endpoint, Format::Openai, raw, path.split('/').next().unwrap_or("call")).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    ctx.passthrough_path = Some(path.to_string());
+    let body = match parse_json(&ctx) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let requested = body.get("model").and_then(|m| m.as_str()).unwrap_or("").to_string();
+    if requested.is_empty() {
+        return error_response(&ctx, 400, "field 'model' wajib diisi");
+    }
+    let span = ctx.span.clone();
+    async move {
+        let mut log = LogStart::new(&state, &ctx, &requested);
+        let budgets = match &ctx.key {
+            Some(k) => crate::budget::applicable(&state.db, &crate::budget::BudgetCtx { org_id: Some(k.org_id), key_id: Some(k.id), user_id: k.owner_user_id, team_id: k.team_id, project_id: k.project_id }).await.unwrap_or_default(),
+            None => vec![],
+        };
+        if let Err(e) = crate::budget::check_scope(&budgets) {
+            return error_response(&ctx, 402, &e.message());
+        }
+        if let Some(k) = &ctx.key {
+            if state.check_rate(k.id, k.rpm_limit, k.tpm_limit, estimate_tokens(&body)).is_err() {
+                return error_response(&ctx, 429, "rate limit key terlampaui");
+            }
+        }
+        let rt = state.rt();
+        let (cands, combo, _, _) = expand(&rt, &state, &requested, &[]);
+        log.0.combo = combo;
+        let mut attempts = vec![];
+        let res = attempt_all(&state, &ctx, &requested, &cands, &Format::Openai, &body, false, &budgets, &mut attempts).await;
+        log.0.attempts = attempts;
+        match res {
+            Err(f) => {
+                finalize(&state, &ctx, log.0, &budgets, None, Usage::default(), 0, f.status, None, Some(f.message.clone()), None, None).await;
+                error_response(&ctx, f.status, &f.message)
+            }
+            Ok(s) => {
+                log.0.connection_id = s.conn_id;
+                let ct = s.resp.headers().get(header::CONTENT_TYPE).cloned().unwrap_or(HeaderValue::from_static("application/json"));
+                let bytes = s.resp.bytes().await.unwrap_or_default();
+                let ms = s.sent_at.elapsed().as_millis() as i64;
+                let is_json = ct.to_str().map(|c| c.contains("json")).unwrap_or(false);
+                let (usage, text) = if is_json {
+                    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                    (Usage::from_openai(v.get("usage").unwrap_or(&Value::Null)), Some(String::from_utf8_lossy(&bytes).to_string()))
+                } else {
+                    (Usage { input_tokens: estimate_tokens(&body), ..Default::default() }, Some(format!("[{} bytes {}]", bytes.len(), ct.to_str().unwrap_or(""))))
+                };
+                finalize(&state, &ctx, log.0, &budgets, Some(&s.cand), usage, 0, 200, text, None, None, Some(ms)).await;
+                let mut r = Response::new(axum::body::Body::from(bytes));
+                r.headers_mut().insert(header::CONTENT_TYPE, ct);
+                r
+            }
+        }
+    }
+    .instrument(span)
+    .await
+}
+
+struct LogStart(crate::logs::LogRecord);
+
+impl LogStart {
+    fn new(state: &AppState, ctx: &ReqCtx, requested: &str) -> LogStart {
+        let rt = state.rt();
+        let body = if rt.settings.log_request_bodies { serde_json::from_slice(&ctx.raw_body).ok() } else { None };
+        LogStart(crate::logs::LogRecord {
+            id: uuid::Uuid::new_v4(),
+            trace_id: Some(ctx.trace_id.clone()),
+            org_id: ctx.key.as_ref().map(|k| k.org_id),
+            key_id: ctx.key.as_ref().map(|k| k.id),
+            user_id: ctx.key.as_ref().and_then(|k| k.owner_user_id),
+            team_id: ctx.key.as_ref().and_then(|k| k.team_id),
+            project_id: ctx.key.as_ref().and_then(|k| k.project_id),
+            endpoint: ctx.endpoint.clone(),
+            client_format: "openai".into(),
+            requested_model: Some(requested.to_string()),
+            request_headers: ctx.headers_json.clone(),
+            request_body: body,
+            client_ip: ctx.client_ip.clone(),
+            user_agent: ctx.user_agent.clone(),
+            ..Default::default()
+        })
+    }
+}
+
+pub async fn embeddings(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {
+    passthrough(s, headers, peer, "/v1/embeddings", "embeddings", raw).await
+}
+
+pub async fn images(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {
+    passthrough(s, headers, peer, "/v1/images/generations", "images/generations", raw).await
+}
+
+pub async fn speech(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {
+    passthrough(s, headers, peer, "/v1/audio/speech", "audio/speech", raw).await
+}
+
+pub async fn moderations(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {
+    passthrough(s, headers, peer, "/v1/moderations", "moderations", raw).await
+}

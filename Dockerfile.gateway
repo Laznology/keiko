@@ -1,0 +1,14 @@
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY catalog ./catalog
+COPY crates ./crates
+RUN cargo build --release -p nr-gateway
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates nodejs npm && rm -rf /var/lib/apt/lists/* && useradd -r -u 10001 ninerouter
+COPY --from=build /src/target/release/ninerouter-gateway /usr/local/bin/ninerouter-gateway
+USER ninerouter
+EXPOSE 20128
+ENV NR_BIND=0.0.0.0:20128
+ENTRYPOINT ["/usr/local/bin/ninerouter-gateway"]

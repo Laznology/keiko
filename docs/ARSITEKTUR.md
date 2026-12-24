@@ -1,0 +1,145 @@
+# Arsitektur 9router-rs
+
+## Gambaran umum
+
+```
+Klien (OpenAI / Anthropic / Gemini / Ollama SDK, Claude Code, Codex, agen MCP)
+        │
+        ▼
+┌──────────────────────────── nr-gateway (Tokio + Axum, port 20128) ───────────────────────────┐
+│ routes_v1.rs ── auth.rs (virtual key) ── budget.rs ── ratelimit.rs                             │
+│      │                                                                                          │
+│ pipeline.rs: resolusi model/combo → penghemat token → loop kandidat × akun → stream/non-stream │
+│      │             │                      │                                                     │
+│ nr-core::translate  executor.rs (URL, auth, proxy, refresh OAuth)   fusion.rs (smart, fusion)    │
+│      │                                                                                          │
+│ logs.rs (writer batch) · telemetry.rs (OTLP + Prometheus) · alerts.rs (webhook budget)          │
+│ mcp.rs (/mcp: agregasi tool, kebijakan, audit) · admin/* (API dashboard, RBAC, audit log)       │
+└──────────────────────────────────────────────┬──────────────────────────────────────────────────┘
+                                               │ sqlx
+                                         PostgreSQL 16
+                                               ▲
+                     dashboard (Next.js 16, shadcn/ui) ── /api/gw proxy dengan cookie httpOnly
+```
+
+Gateway adalah satu biner. Semua state routing yang sering dibaca (katalog, combo, alias, koneksi terdekripsi, harga, setting) dimuat ke snapshot `Runtime` di memori dan dimuat ulang setiap kali admin mengubah konfigurasi. State cepat berubah (cooldown akun, round-robin, EWMA latensi, jendela rate limit, cache key) disimpan di `DashMap` per proses.
+
+## Alur request chat
+
+1. `routes_v1.rs` membuat `ReqCtx`: span OTEL `gen_ai.request` (induk dari header `traceparent`), IP klien (X-Forwarded-For hanya dipercaya dari loopback), header tersamar, body mentah.
+2. `auth.rs` memvalidasi virtual key (hash SHA-256 berpepper, cache 10 detik, cek status dan kedaluwarsa).
+3. `pipeline::chat`:
+   - budget non-model (org, tim, proyek, pengguna, key) dicek; habis → HTTP 402;
+   - rate limit RPM/TPM per key; terlampaui → HTTP 429;
+   - nama model diselesaikan (`nr_core::model`): combo → alias → `prefix/model` → tebakan awalan;
+   - combo diekspansi (bersarang, anti-siklus) dan diurutkan sesuai strategi;
+   - penghemat token RTK dan caveman diterapkan pada body klien.
+4. `attempt_all` mencoba kandidat satu per satu. Per kandidat: cek izin model key, model nonaktif, budget model, format upstream; lalu tiap akun (urut prioritas, fill-first atau round-robin, akun cooldown dilewati). Error diklasifikasi `nr_core::errors::classify`:
+
+| Kondisi | Tindakan |
+|---|---|
+| Teks error berisi "rate limit", "quota exceeded", "capacity", "overloaded", dll., atau status 429 | Cooldown akun dengan backoff eksponensial 2 detik s.d. 5 menit, coba akun berikutnya |
+| 401, 402, 403, 404 | Cooldown akun 2 menit, coba akun berikutnya |
+| 4xx lain (konteks terlalu panjang, body salah) | Akun tidak di-cooldown, lanjut ke anggota combo berikutnya |
+| 5xx, error jaringan | Cooldown transien 30 detik, coba akun berikutnya |
+
+5. Sukses non-stream: respons diterjemahkan ke format klien, usage diambil dari format upstream. Sukses stream: task Tokio membaca SSE upstream, mengurai (`StreamDecoder`), menyandikan ulang ke format klien (`StreamEncoder`) atau meneruskan byte apa adanya bila formatnya sama, sambil mencatat TTFT dan usage.
+6. `finalize`: hitung biaya (mikro-USD), catat ke budget secara atomik (`INSERT … ON CONFLICT DO UPDATE`), kirim webhook bila melewati ambang peringatan, metrik Prometheus, atribut span GenAI, lalu kirim `LogRecord` ke writer batch.
+
+## Skema data
+
+`crates/nr-gateway/migrations/0001_init.sql`:
+
+| Tabel | Fungsi |
+|---|---|
+| `organizations`, `users`, `teams`, `team_members`, `projects` | Manajemen pengguna enterprise (RBAC owner/admin/member/viewer, SSO OIDC) |
+| `virtual_keys` | Key per use case: hash, pemilik, tim, proyek, model diizinkan/diblokir, tool MCP diizinkan, RPM, TPM, kedaluwarsa, metadata |
+| `budgets`, `budget_spend` | Budget per org/tim/proyek/pengguna/key/model dengan periode harian–total, ambang peringatan dan aksi blokir |
+| `provider_connections` | Akun upstream; API key, access token dan refresh token terenkripsi AES-256-GCM |
+| `provider_nodes`, `custom_models` | Provider kustom (deployment sendiri) dan model kustom |
+| `combos`, `model_aliases`, `disabled_models`, `pricing_overrides`, `settings` | Konfigurasi routing dan harga |
+| `request_logs` | Satu baris per request: token input/output/cache read/cache write/reasoning, biaya, latensi total, TTFT, latensi upstream, daftar percobaan, header tersamar, body request mentah (JSONB atau teks), body respons, IP, user agent, trace id |
+| `mcp_servers`, `mcp_call_logs` | Server MCP upstream (header/env terenkripsi) dan audit pemanggilan tool |
+| `audit_logs` | Jejak perubahan oleh admin |
+
+## Pemetaan fitur 9router asli
+
+Status: **Diporting** = perilaku setara; **Sebagian** = inti ada, detail tertentu belum; **Belum** = tidak ada di versi ini.
+
+| Fitur 9router | Lokasi di 9router | Lokasi di 9router-rs | Status |
+|---|---|---|---|
+| Endpoint `/v1/chat/completions` | `src/app/api/v1/chat` | `routes_v1::chat_completions` | Diporting |
+| `/v1/messages`, `count_tokens` (Claude Code) | `src/app/api/v1/messages` | `routes_v1::messages`, `count_tokens` (estimasi 4 karakter/token) | Diporting |
+| `/v1/responses` (Codex) | `src/app/api/v1/responses` | `routes_v1::responses` | Diporting; `/v1/responses/compact` belum |
+| `/v1/api/chat` gaya Ollama | `src/app/api/v1/api/chat` | `routes_v1::ollama_chat`, juga `/api/chat`, `/api/tags` | Diporting |
+| `/v1beta/models/*` gaya Gemini | `src/app/api/v1beta` | `routes_v1::gemini`, `gemini_models` | Diporting |
+| `/v1/models` + combo | `src/app/api/v1/models` | `routes_v1::list_models`, `get_model` | Diporting |
+| Embeddings, image generation, TTS | `open-sse/handlers/` | `routes_v1::embeddings`, `images`, `speech`, `moderations` (passthrough provider OpenAI-compatible) | Sebagian |
+| STT, video, web search, web fetch, System One | `open-sse/handlers/` | – | Belum |
+| Registry provider (≈150) | `open-sse/providers/registry/` | `catalog/providers.json` via `nr_core::catalog` | Diporting sebagai data; 96 provider dapat dirutekan |
+| Translator OpenAI ↔ Claude ↔ Gemini ↔ Responses ↔ Ollama | `open-sse/translator/` | `nr_core::translate::{claude, gemini, responses, ollama}` (request, respons, stream) | Diporting |
+| Translator Kiro, Cursor, Vertex, Antigravity, CommandCode, provider "web" | `open-sse/translator/`, `executors/` | – (`Format::Unsupported`) | Belum |
+| Resolusi nama model, prefix, tebakan provider | `open-sse/services/model.js` | `nr_core::model` | Diporting |
+| Combo fallback, round-robin (sticky) | `open-sse/services/combo.js` | `nr_core::combo`, `pipeline::expand` | Diporting |
+| Combo smart (router model) | `open-sse/services/combo.js` | `fusion::smart_pick` (`config.router_model`) | Sebagian: pilih satu indeks, tanpa kebijakan smart-switch-70/90 |
+| Combo fusion (judge) | `handleFusionChat` | `fusion::fusion` (`config.judge_model`) | Sebagian: anggota dipanggil non-stream |
+| Combo bersarang, tolak referensi melingkar | `src/sse/handlers/chat.js` | `combo::flatten`, `combo::has_cycle`, `admin::providers::upsert_combo` | Diporting |
+| Multi-akun fill-first / round-robin | `src/sse/services/auth.js` | `pipeline::ordered_connections` | Diporting |
+| Aturan cooldown & backoff | `open-sse/config/errorConfig.js` | `nr_core::errors`, `state::apply_cooldown` | Diporting |
+| Refresh token OAuth | `src/sse/services/tokenRefresh.js`, `backgroundTokenRefresh.js` | `executor::ensure_fresh`, `refresh_oauth`, job latar di `lib::spawn_background` | Sebagian: grant `refresh_token` generik; alur login OAuth per provider belum, token dimasukkan manual |
+| Proxy keluar per koneksi | `open-sse/utils/proxyFetch.js` | `state::client_for` (HTTP/SOCKS), plus `HTTPS_PROXY` global | Sebagian: rotasi proxy pool belum |
+| Capacity adapter media | `open-sse/services/capacityAdapter.js` | – | Belum |
+| Penghemat token RTK | `open-sse/rtk/` | `nr_core::rtk` (normalize, dedup-log, potong kepala/ekor, pengecualian tool baca) | Sebagian: filter git/pytest/go-test khusus belum |
+| Caveman | `open-sse/rtk/caveman.js` | `pipeline::apply_savers` | Diporting |
+| Headroom, Ponytail, pxpipe | `open-sse/rtk/`, `src/lib/pxpipe` | – | Belum |
+| Header `X-9Router-Token-Saver: off` | `chatCore.js` | `routes_v1::make_ctx` | Diporting |
+| Bypass request warmup Claude Code | `open-sse/utils/bypassHandler.js` | – | Belum |
+| API key + batas model per key | `src/sse/services/keyAccess.js` | `auth::VirtualKey::allows_model` (glob, allow dan block) | Diporting dan diperluas |
+| Setting `requireApiKey` | `settingsRepo.js` | `Settings::require_api_key` | Diporting |
+| Login password, JWT cookie | `src/dashboardGuard.js` | `admin::auth::login` (Argon2id), cookie httpOnly di dashboard | Diporting |
+| SSO OIDC | `src/lib/auth/` | `admin::auth::oidc_login`, `oidc_callback` | Diporting |
+| SSO SAML | `@node-saml` | – | Belum |
+| Provider node OpenAI/Anthropic-compatible | `src/lib/db/repos/nodesRepo.js` | `admin::providers::create_node` (+ Gemini, Responses, Ollama) | Diporting |
+| Alias model, model nonaktif, override harga | `aliasRepo`, `disabledModelsRepo`, `pricingRepo` | `admin::providers` | Diporting |
+| Pelacakan pemakaian & estimasi biaya | `usageRepo`, `docs/usage-by-key.md` | `request_logs`, `admin::observe::summary`, `timeseries` | Diporting dan diperluas |
+| Halaman kuota (cooldown akun) | dashboard `quota` | `admin::observe::cooldowns`, Overview | Sebagian: pembaca kuota sisa per provider belum |
+| Log request opsional (`ENABLE_REQUEST_LOGS`) | `logs/` | `logs.rs`, selalu aktif dengan setting body | Diporting dan diperluas |
+| Health check `/api/health` | `src/app/api/health` | `lib::health` | Diporting |
+| Tunnel Cloudflare / Tailscale | `src/lib/tunnel/` | – (pakai reverse proxy) | Belum |
+| MITM IDE (Antigravity, Copilot, Kiro, Cursor) | `src/mitm/` | – | Belum, sengaja tidak diporting karena memasang sertifikat root dan mengubah DNS |
+| Penulis konfigurasi CLI tool | `src/app/api/cli-tools/` | Halaman Integrations (cuplikan, tidak menulis berkas) | Sebagian |
+| Cloud sync | `CLOUD_URL` | – | Belum |
+| CLI npm + tray | `cli/` | Biner `ninerouter-gateway` + Docker | Belum |
+| Skills `SKILL.md` | `skills/` | – | Belum |
+| Dashboard providers, combos, endpoint, usage, settings, console log | `src/app/(dashboard)` | `dashboard/src/app/(app)/*` | Diporting dengan desain baru |
+| Dashboard translator playground, proxy pools, mitm, cli-tools, skills | `src/app/(dashboard)` | – | Belum |
+
+## Pemetaan fitur baru
+
+| Fitur | Lokasi |
+|---|---|
+| 01 Model catalog lintas provider + model kustom | `nr_core::catalog`, `catalog/*.json`, tabel `custom_models`, `admin::providers::catalog_models`, halaman Models |
+| 02 Budgeting per tim, proyek, pengguna, key, model | `budget.rs`, tabel `budgets`/`budget_spend`, `admin::keys`, halaman Budgets |
+| 03 Provider fallback | `pipeline::attempt_all`, combo, field `models` ad-hoc, budget model yang memicu fallback |
+| 04 MCP gateway | `mcp.rs` (`/mcp`, HTTP dan stdio upstream, namespace `server__tool`, kebijakan per key dan per server, kredensial terenkripsi, audit), halaman MCP |
+| 05 Virtual key management | `auth.rs`, tabel `virtual_keys`, `admin::keys`, halaman Virtual keys |
+| 06 Unified interface | Format poros OpenAI di `nr_core::translate`, satu `/v1` untuk semua provider |
+| 07 Drop-in replacement | Endpoint OpenAI, Anthropic, Gemini, Ollama, Responses; halaman Integrations |
+| 08 Built-in observability | `telemetry.rs` (OTLP/HTTP, atribut `gen_ai.*`, `traceparent`), `/metrics` Prometheus, Overview dan Request logs |
+| Budget per API key | `NewKey.budget` di `admin::keys::create_key` |
+| User management enterprise | `admin::org`, `admin::auth`, RBAC `auth::Role`, audit log, SSO OIDC dengan provisioning otomatis dan batas domain |
+| Log per request (token input/output/cache, body mentah, waktu respons) | `logs.rs`, `pipeline::finalize`, `admin::observe::get_log`, dialog detail di halaman Request logs |
+| Strategi combo tambahan: weighted, cheapest, least-latency | `nr_core::combo` |
+| Peringatan budget via webhook | `alerts.rs` |
+
+## Status pengujian
+
+Dijalankan di lingkungan pengembangan dengan PostgreSQL 16 lokal:
+
+- `cargo test -p nr-core`: 37 tes unit (translator request/respons/stream tiap format, usage dan cache token, harga, glob, cooldown, combo, RTK, SSE parser).
+- `cargo test -p nr-gateway`: 8 tes unit + 12 tes integrasi end-to-end: auth key dan kontrol akses model, fallback akun dan cooldown 429, fallback combo lintas provider dengan error 401 dan error konteks, terjemahan OpenAI→Anthropic non-stream dan stream dengan token cache, klien Anthropic stream→upstream OpenAI, budget key memblokir setelah limit, log request lengkap (body mentah, header tersamar, latensi, TTFT, trace id), budget model memicu fallback combo, rate limit RPM, passthrough embeddings, MCP gateway (initialize, tools/list terfilter, tools/call, penolakan kebijakan, audit), RBAC member vs admin, daftar model dan health, klien Gemini (non-stream dan stream) dan klien Ollama (non-stream dan NDJSON) ke upstream OpenAI.
+- `cargo clippy --workspace --all-targets`: 0 peringatan.
+- Dashboard: `next build` (TypeScript strict) lulus, 13 halaman; login dan proxy API dicek manual lewat HTTP terhadap gateway yang berjalan.
+- Ekspor OTLP dicek dengan penerima OTLP/HTTP tiruan: span terkirim dengan atribut `gen_ai.*` dan trace id dari `traceparent` dipertahankan; `/metrics` memuat `nr_requests_total` dan `nr_tokens_total`.
+
+Belum diuji: `docker compose` (tidak ada Docker daemon di lingkungan build), tampilan dashboard di browser, provider sungguhan (tanpa API key), alur SSO OIDC dengan IdP sungguhan, server MCP stdio, refresh token OAuth, strategi smart dan fusion terhadap model sungguhan, upstream berformat Gemini dan Responses (hanya translator unitnya yang diuji).

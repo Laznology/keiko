@@ -1,0 +1,497 @@
+//! Katalog model, koneksi provider, provider node, model kustom, combo, alias,
+//! harga, model nonaktif dan setting global.
+
+use axum::extract::{Path, Query, State};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::Instant;
+use uuid::Uuid;
+
+use nr_core::combo::{has_cycle, Strategy};
+
+use crate::auth::{Admin, ApiError, Role};
+use crate::executor;
+use crate::state::{AppState, Settings};
+
+async fn reload_rt(s: &AppState) -> Result<(), ApiError> {
+    s.reload().await.map_err(ApiError::from)
+}
+
+pub async fn reload(State(s): State<AppState>, a: Admin) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    reload_rt(&s).await?;
+    s.mcp.reload(&s.db, &s.crypto).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn catalog_providers(State(s): State<AppState>, _a: Admin) -> Json<Value> {
+    let rt = s.rt();
+    let list: Vec<Value> = rt
+        .catalog
+        .providers()
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id, "alias": p.alias, "name": p.name, "website": p.website, "color": p.color,
+                "category": p.category, "auth_type": p.auth_type, "format": p.format, "base_url": p.base_url,
+                "has_free": p.has_free, "custom": p.custom, "supported": p.is_supported(),
+                "model_count": p.models.len(), "connection_count": rt.connections.get(&p.id).map(|c| c.len()).unwrap_or(0),
+                "service_kinds": p.service_kinds,
+            })
+        })
+        .collect();
+    Json(json!({"providers": list, "total_models": rt.catalog.model_count()}))
+}
+
+#[derive(Deserialize)]
+pub struct ModelQuery {
+    pub q: Option<String>,
+    pub provider: Option<String>,
+    pub kind: Option<String>,
+    pub connected: Option<bool>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+pub async fn catalog_models(State(s): State<AppState>, _a: Admin, Query(q): Query<ModelQuery>) -> Json<Value> {
+    let rt = s.rt();
+    let needle = q.q.unwrap_or_default().to_lowercase();
+    let mut out = Vec::new();
+    for p in rt.catalog.providers() {
+        if q.provider.as_deref().map(|x| x != p.id).unwrap_or(false) {
+            continue;
+        }
+        let connected = rt.connections.contains_key(&p.id);
+        if q.connected.unwrap_or(false) && !connected {
+            continue;
+        }
+        let prefix = p.alias.clone().unwrap_or_else(|| p.id.clone());
+        for m in &p.models {
+            if q.kind.as_deref().map(|k| k != m.kind).unwrap_or(false) {
+                continue;
+            }
+            if !needle.is_empty() && !m.id.to_lowercase().contains(&needle) && !m.name.to_lowercase().contains(&needle) && !p.id.contains(&needle) {
+                continue;
+            }
+            let price = rt.pricing.lookup(&p.id, &m.id);
+            out.push(json!({
+                "id": format!("{prefix}/{}", m.id), "model": m.id, "name": m.name, "kind": m.kind, "provider": p.id,
+                "provider_name": p.name, "custom": m.custom, "connected": connected, "context_window": m.context_window,
+                "disabled": rt.disabled.contains(&(p.id.clone(), m.id.clone())), "pricing": price,
+            }));
+        }
+    }
+    let total = out.len();
+    let off = q.offset.unwrap_or(0).min(total);
+    let lim = q.limit.unwrap_or(200).min(2000);
+    let page: Vec<Value> = out.into_iter().skip(off).take(lim).collect();
+    Json(json!({"total": total, "models": page}))
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct ConnRow {
+    pub id: Uuid,
+    pub provider_id: String,
+    pub name: String,
+    pub auth_type: String,
+    pub has_secret: bool,
+    pub token_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub oauth_token_url: Option<String>,
+    pub base_url_override: Option<String>,
+    pub extra_headers: Value,
+    pub proxy_url: Option<String>,
+    pub priority: i32,
+    pub is_active: bool,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub async fn list_connections(State(s): State<AppState>, a: Admin) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Viewer)?;
+    let rows = sqlx::query_as::<_, ConnRow>("SELECT id, provider_id, name, auth_type, secret_enc IS NOT NULL AS has_secret, token_expires_at, oauth_token_url, base_url_override, extra_headers, proxy_url, priority, is_active, created_at FROM provider_connections ORDER BY provider_id, priority").fetch_all(&s.db).await?;
+    let now = Instant::now();
+    let list: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            let cd = s.cooldowns.get(&r.id.to_string()).filter(|c| c.until > now).map(|c| json!({"remaining_ms": (c.until - now).as_millis() as u64, "level": c.level, "status": c.reason_status}));
+            let mut v = serde_json::to_value(&r).unwrap_or(json!({}));
+            v["cooldown"] = cd.unwrap_or(Value::Null);
+            v
+        })
+        .collect();
+    Ok(Json(json!(list)))
+}
+
+#[derive(Deserialize)]
+pub struct NewConn {
+    pub provider_id: String,
+    pub name: String,
+    #[serde(default = "apikey")]
+    pub auth_type: String,
+    pub api_key: Option<String>,
+    pub refresh_token: Option<String>,
+    pub token_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub oauth_token_url: Option<String>,
+    pub oauth_client_id: Option<String>,
+    pub base_url_override: Option<String>,
+    #[serde(default)]
+    pub extra_headers: HashMap<String, String>,
+    pub proxy_url: Option<String>,
+    #[serde(default = "hundred")]
+    pub priority: i32,
+    pub is_active: Option<bool>,
+}
+
+fn apikey() -> String {
+    "apikey".into()
+}
+fn hundred() -> i32 {
+    100
+}
+
+pub async fn create_connection(State(s): State<AppState>, a: Admin, Json(r): Json<NewConn>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let rt = s.rt();
+    let p = rt.catalog.get(&r.provider_id).ok_or_else(|| ApiError::bad(format!("provider '{}' tidak ada di katalog", r.provider_id)))?;
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO provider_connections (id, provider_id, name, auth_type, secret_enc, refresh_token_enc, token_expires_at, oauth_token_url, oauth_client_id, base_url_override, extra_headers, proxy_url, priority, is_active) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
+        .bind(id)
+        .bind(&p.id)
+        .bind(&r.name)
+        .bind(&r.auth_type)
+        .bind(r.api_key.as_deref().filter(|k| !k.is_empty()).map(|k| s.crypto.encrypt(k)))
+        .bind(r.refresh_token.as_deref().filter(|k| !k.is_empty()).map(|k| s.crypto.encrypt(k)))
+        .bind(r.token_expires_at)
+        .bind(&r.oauth_token_url)
+        .bind(&r.oauth_client_id)
+        .bind(r.base_url_override.filter(|u| !u.is_empty()))
+        .bind(json!(r.extra_headers))
+        .bind(r.proxy_url.filter(|u| !u.is_empty()))
+        .bind(r.priority)
+        .bind(r.is_active.unwrap_or(true))
+        .execute(&s.db)
+        .await?;
+    reload_rt(&s).await?;
+    super::audit(&s, &a, "connection.create", &id.to_string(), json!({"provider": p.id, "name": r.name})).await;
+    Ok(Json(json!({"id": id})))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateConn {
+    pub name: Option<String>,
+    pub api_key: Option<String>,
+    pub base_url_override: Option<String>,
+    pub extra_headers: Option<HashMap<String, String>>,
+    pub proxy_url: Option<String>,
+    pub priority: Option<i32>,
+    pub is_active: Option<bool>,
+}
+
+pub async fn update_connection(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid>, Json(r): Json<UpdateConn>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    sqlx::query("UPDATE provider_connections SET name = COALESCE($2, name), secret_enc = COALESCE($3, secret_enc), base_url_override = COALESCE($4, base_url_override), extra_headers = COALESCE($5, extra_headers), proxy_url = COALESCE($6, proxy_url), priority = COALESCE($7, priority), is_active = COALESCE($8, is_active) WHERE id = $1")
+        .bind(id)
+        .bind(&r.name)
+        .bind(r.api_key.as_deref().filter(|k| !k.is_empty()).map(|k| s.crypto.encrypt(k)))
+        .bind(&r.base_url_override)
+        .bind(r.extra_headers.map(|h| json!(h)))
+        .bind(&r.proxy_url)
+        .bind(r.priority)
+        .bind(r.is_active)
+        .execute(&s.db)
+        .await?;
+    s.clear_cooldown(&id);
+    reload_rt(&s).await?;
+    super::audit(&s, &a, "connection.update", &id.to_string(), json!({"rotated_secret": r.api_key.is_some()})).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn delete_connection(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    sqlx::query("DELETE FROM provider_connections WHERE id = $1").bind(id).execute(&s.db).await?;
+    reload_rt(&s).await?;
+    super::audit(&s, &a, "connection.delete", &id.to_string(), json!({})).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct TestReq {
+    pub model: Option<String>,
+}
+
+/// Uji koneksi dengan satu request chat kecil.
+pub async fn test_connection(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid>, body: Option<Json<TestReq>>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let rt = s.rt();
+    let conn = rt.connections.values().flatten().find(|c| c.id == id).cloned().ok_or_else(|| ApiError::bad("koneksi tidak aktif atau tidak ada"))?;
+    let p = rt.catalog.get(&conn.provider_id).cloned().ok_or_else(ApiError::not_found)?;
+    let model = body.and_then(|b| b.0.model).or_else(|| p.models.iter().find(|m| m.kind == "llm").map(|m| m.id.clone())).ok_or_else(|| ApiError::bad("isi field model untuk uji"))?;
+    let fmt = p.wire_format();
+    let oa = json!({"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "Reply with: ok"}]});
+    let body_up = nr_core::translate::translate_request(&nr_core::Format::Openai, &fmt, oa).map_err(|e| ApiError::bad(e.to_string()))?;
+    let conn = s.ensure_fresh(&conn).await;
+    let t = executor::build(&p, Some(&conn), &model, body_up, false).map_err(ApiError::bad)?;
+    let start = Instant::now();
+    let r = s.client_for(conn.proxy_url.as_deref()).post(&t.url).headers(t.headers).json(&t.body).send().await;
+    let ms = start.elapsed().as_millis() as u64;
+    Ok(Json(match r {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            json!({"ok": (200..300).contains(&status), "status": status, "latency_ms": ms, "model": model, "body": text.chars().take(600).collect::<String>()})
+        }
+        Err(e) => json!({"ok": false, "status": 0, "latency_ms": ms, "error": e.to_string()}),
+    }))
+}
+
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+pub struct NodeRow {
+    pub id: String,
+    pub name: String,
+    pub format: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub headers: Value,
+}
+
+pub async fn list_nodes(State(s): State<AppState>, _a: Admin) -> Result<Json<Vec<NodeRow>>, ApiError> {
+    Ok(Json(sqlx::query_as::<_, NodeRow>("SELECT id, name, format, base_url, headers FROM provider_nodes ORDER BY id").fetch_all(&s.db).await?))
+}
+
+pub async fn create_node(State(s): State<AppState>, a: Admin, Json(r): Json<NodeRow>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let id = r.id.trim().to_lowercase();
+    if id.is_empty() || id.contains('/') {
+        return Err(ApiError::bad("prefix tidak boleh kosong atau berisi '/'"));
+    }
+    if s.rt().catalog.get(&id).map(|p| !p.custom).unwrap_or(false) {
+        return Err(ApiError::bad("prefix sudah dipakai provider bawaan"));
+    }
+    sqlx::query("INSERT INTO provider_nodes (id, name, format, base_url, headers) VALUES ($1,$2,$3,$4,$5)")
+        .bind(&id)
+        .bind(&r.name)
+        .bind(&r.format)
+        .bind(&r.base_url)
+        .bind(if r.headers.is_null() { json!({}) } else { r.headers.clone() })
+        .execute(&s.db)
+        .await?;
+    reload_rt(&s).await?;
+    super::audit(&s, &a, "provider_node.create", &id, json!({"base_url": r.base_url, "format": r.format})).await;
+    Ok(Json(json!({"id": id})))
+}
+
+pub async fn delete_node(State(s): State<AppState>, a: Admin, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    sqlx::query("DELETE FROM provider_nodes WHERE id = $1").bind(&id).execute(&s.db).await?;
+    reload_rt(&s).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+pub struct CustomModel {
+    pub provider_id: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default = "llm")]
+    pub kind: String,
+    pub context_window: Option<i64>,
+}
+
+fn llm() -> String {
+    "llm".into()
+}
+
+#[derive(Deserialize)]
+pub struct NewCustomModel {
+    #[serde(flatten)]
+    pub model: CustomModel,
+    pub input_price: Option<f64>,
+    pub output_price: Option<f64>,
+    pub cached_price: Option<f64>,
+}
+
+pub async fn list_custom_models(State(s): State<AppState>, _a: Admin) -> Result<Json<Vec<CustomModel>>, ApiError> {
+    Ok(Json(sqlx::query_as::<_, CustomModel>("SELECT provider_id, model_id, display_name, kind, context_window FROM custom_models ORDER BY provider_id, model_id").fetch_all(&s.db).await?))
+}
+
+pub async fn create_custom_model(State(s): State<AppState>, a: Admin, Json(r): Json<NewCustomModel>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let m = &r.model;
+    if s.rt().catalog.get(&m.provider_id).is_none() {
+        return Err(ApiError::bad("provider tidak dikenal; buat provider node dulu untuk deployment sendiri"));
+    }
+    sqlx::query("INSERT INTO custom_models (provider_id, model_id, display_name, kind, context_window) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (provider_id, model_id) DO UPDATE SET display_name = EXCLUDED.display_name, kind = EXCLUDED.kind, context_window = EXCLUDED.context_window")
+        .bind(&m.provider_id)
+        .bind(&m.model_id)
+        .bind(&m.display_name)
+        .bind(&m.kind)
+        .bind(m.context_window)
+        .execute(&s.db)
+        .await?;
+    if r.input_price.is_some() || r.output_price.is_some() {
+        sqlx::query("INSERT INTO pricing_overrides (provider_id, model_id, input, output, cached) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (provider_id, model_id) DO UPDATE SET input = EXCLUDED.input, output = EXCLUDED.output, cached = EXCLUDED.cached")
+            .bind(&m.provider_id)
+            .bind(&m.model_id)
+            .bind(r.input_price.unwrap_or(0.0))
+            .bind(r.output_price.unwrap_or(0.0))
+            .bind(r.cached_price.unwrap_or(0.0))
+            .execute(&s.db)
+            .await?;
+    }
+    reload_rt(&s).await?;
+    super::audit(&s, &a, "custom_model.upsert", &format!("{}/{}", m.provider_id, m.model_id), json!({})).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn delete_custom_model(State(s): State<AppState>, a: Admin, Path((p, m)): Path<(String, String)>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    sqlx::query("DELETE FROM custom_models WHERE provider_id = $1 AND model_id = $2").bind(&p).bind(&m).execute(&s.db).await?;
+    reload_rt(&s).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn list_combos(State(s): State<AppState>, _a: Admin) -> Json<Value> {
+    let rt = s.rt();
+    let mut v: Vec<_> = rt.combos.values().cloned().collect();
+    v.sort_by(|a, b| a.name.cmp(&b.name));
+    Json(json!(v))
+}
+
+#[derive(Deserialize)]
+pub struct ComboReq {
+    pub name: String,
+    #[serde(default)]
+    pub strategy: Strategy,
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub config: Value,
+}
+
+pub async fn upsert_combo(State(s): State<AppState>, a: Admin, Json(r): Json<ComboReq>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    if r.name.contains('/') || r.name.trim().is_empty() {
+        return Err(ApiError::bad("nama combo tidak boleh kosong atau berisi '/'"));
+    }
+    if r.models.is_empty() {
+        return Err(ApiError::bad("combo butuh minimal satu model"));
+    }
+    let mut map = s.rt().combo_members();
+    map.insert(r.name.clone(), r.models.clone());
+    if has_cycle(&r.name, &map) {
+        return Err(ApiError::bad("Circular combo reference"));
+    }
+    let strategy = serde_json::to_value(r.strategy).ok().and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_else(|| "fallback".into());
+    sqlx::query("INSERT INTO combos (name, strategy, models, config) VALUES ($1,$2,$3,$4) ON CONFLICT (name) DO UPDATE SET strategy = EXCLUDED.strategy, models = EXCLUDED.models, config = EXCLUDED.config")
+        .bind(&r.name)
+        .bind(&strategy)
+        .bind(&r.models)
+        .bind(if r.config.is_null() { json!({}) } else { r.config.clone() })
+        .execute(&s.db)
+        .await?;
+    reload_rt(&s).await?;
+    super::audit(&s, &a, "combo.upsert", &r.name, json!({"strategy": strategy, "models": r.models})).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn delete_combo(State(s): State<AppState>, a: Admin, Path(name): Path<String>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    sqlx::query("DELETE FROM combos WHERE name = $1").bind(&name).execute(&s.db).await?;
+    reload_rt(&s).await?;
+    super::audit(&s, &a, "combo.delete", &name, json!({})).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn list_aliases(State(s): State<AppState>, _a: Admin) -> Json<Value> {
+    Json(json!(s.rt().aliases))
+}
+
+pub async fn put_aliases(State(s): State<AppState>, a: Admin, Json(m): Json<HashMap<String, String>>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let mut tx = s.db.begin().await?;
+    sqlx::query("DELETE FROM model_aliases").execute(&mut *tx).await?;
+    for (k, v) in &m {
+        sqlx::query("INSERT INTO model_aliases (alias, target) VALUES ($1,$2)").bind(k).bind(v).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    reload_rt(&s).await?;
+    super::audit(&s, &a, "aliases.replace", "", json!({"count": m.len()})).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+pub struct PriceRow {
+    pub provider_id: String,
+    pub model_id: String,
+    pub input: f64,
+    pub output: f64,
+    #[serde(default)]
+    pub cached: f64,
+    #[serde(default)]
+    pub reasoning: f64,
+    #[serde(default)]
+    pub cache_creation: f64,
+}
+
+pub async fn list_pricing(State(s): State<AppState>, _a: Admin) -> Result<Json<Vec<PriceRow>>, ApiError> {
+    Ok(Json(sqlx::query_as::<_, PriceRow>("SELECT provider_id, model_id, input, output, cached, reasoning, cache_creation FROM pricing_overrides ORDER BY provider_id, model_id").fetch_all(&s.db).await?))
+}
+
+pub async fn upsert_pricing(State(s): State<AppState>, a: Admin, Json(r): Json<PriceRow>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    sqlx::query("INSERT INTO pricing_overrides (provider_id, model_id, input, output, cached, reasoning, cache_creation) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (provider_id, model_id) DO UPDATE SET input = EXCLUDED.input, output = EXCLUDED.output, cached = EXCLUDED.cached, reasoning = EXCLUDED.reasoning, cache_creation = EXCLUDED.cache_creation")
+        .bind(&r.provider_id)
+        .bind(&r.model_id)
+        .bind(r.input)
+        .bind(r.output)
+        .bind(r.cached)
+        .bind(r.reasoning)
+        .bind(r.cache_creation)
+        .execute(&s.db)
+        .await?;
+    reload_rt(&s).await?;
+    super::audit(&s, &a, "pricing.upsert", &format!("{}/{}", r.provider_id, r.model_id), json!({"input": r.input, "output": r.output})).await;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn delete_pricing(State(s): State<AppState>, a: Admin, Path((p, m)): Path<(String, String)>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    sqlx::query("DELETE FROM pricing_overrides WHERE provider_id = $1 AND model_id = $2").bind(&p).bind(&m).execute(&s.db).await?;
+    reload_rt(&s).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn list_disabled(State(s): State<AppState>, _a: Admin) -> Json<Value> {
+    let rt = s.rt();
+    Json(json!(rt.disabled.iter().map(|(p, m)| format!("{p}/{m}")).collect::<Vec<_>>()))
+}
+
+pub async fn put_disabled(State(s): State<AppState>, a: Admin, Json(list): Json<Vec<String>>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let mut tx = s.db.begin().await?;
+    sqlx::query("DELETE FROM disabled_models").execute(&mut *tx).await?;
+    for item in &list {
+        if let Some((p, m)) = item.split_once('/') {
+            sqlx::query("INSERT INTO disabled_models (provider_id, model_id) VALUES ($1,$2) ON CONFLICT DO NOTHING").bind(p).bind(m).execute(&mut *tx).await?;
+        }
+    }
+    tx.commit().await?;
+    reload_rt(&s).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+pub async fn get_settings(State(s): State<AppState>, _a: Admin) -> Json<Settings> {
+    Json(s.rt().settings.clone())
+}
+
+pub async fn put_settings(State(s): State<AppState>, a: Admin, Json(new): Json<Settings>) -> Result<Json<Settings>, ApiError> {
+    a.require(Role::Admin)?;
+    if !matches!(new.account_strategy.as_str(), "fill-first" | "round-robin") {
+        return Err(ApiError::bad("account_strategy harus fill-first atau round-robin"));
+    }
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('global', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value").bind(json!(new)).execute(&s.db).await?;
+    reload_rt(&s).await?;
+    super::audit(&s, &a, "settings.update", "global", json!(new)).await;
+    Ok(Json(s.rt().settings.clone()))
+}
