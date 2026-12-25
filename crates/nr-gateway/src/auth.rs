@@ -1,12 +1,13 @@
 //! Autentikasi: virtual key untuk API `/v1` dan MCP, serta JWT sesi untuk API admin.
 
-use axum::extract::FromRequestParts;
+use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -169,11 +170,14 @@ pub struct Claims {
     pub role: String,
     pub exp: usize,
     pub iat: usize,
+    /// Login lewat SSO: kewajiban ganti password tidak berlaku untuk sesi ini.
+    #[serde(default)]
+    pub sso: bool,
 }
 
-pub fn issue_jwt(secret: &str, user: Uuid, org: Uuid, role: Role, ttl_hours: i64) -> String {
+pub fn issue_jwt(secret: &str, user: Uuid, org: Uuid, role: Role, ttl_hours: i64, sso: bool) -> String {
     let now = chrono::Utc::now().timestamp() as usize;
-    let c = Claims { sub: user, org, role: role.as_str().into(), iat: now, exp: now + (ttl_hours * 3600) as usize };
+    let c = Claims { sub: user, org, role: role.as_str().into(), iat: now, exp: now + (ttl_hours * 3600) as usize, sso };
     jsonwebtoken::encode(&jsonwebtoken::Header::default(), &c, &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes())).expect("jwt")
 }
 
@@ -184,6 +188,15 @@ pub struct Admin {
     pub org_id: Uuid,
     pub role: Role,
     pub email: String,
+    pub ip: Option<String>,
+}
+
+/// Sesi yang valid tetapi mungkin masih wajib ganti password. Hanya untuk profil
+/// dan ganti password; endpoint lain memakai [`Admin`].
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub admin: Admin,
+    pub must_change_password: bool,
 }
 
 impl Admin {
@@ -196,11 +209,18 @@ impl Admin {
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
+    /// Kode stabil untuk klien yang menerjemahkan pesan.
+    pub code: Option<&'static str>,
+    pub retry_after: Option<i64>,
 }
 
 impl ApiError {
     pub fn new(status: StatusCode, msg: impl Into<String>) -> Self {
-        ApiError { status, message: msg.into() }
+        ApiError { status, message: msg.into(), code: None, retry_after: None }
+    }
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
     }
     pub fn bad(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, msg)
@@ -218,7 +238,15 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({"error": {"message": self.message}}))).into_response()
+        let mut body = json!({"error": {"message": self.message}});
+        if let Some(c) = self.code {
+            body["error"]["code"] = json!(c);
+        }
+        let mut r = (self.status, Json(body)).into_response();
+        if let Some(s) = self.retry_after {
+            r.headers_mut().insert(axum::http::header::RETRY_AFTER, s.into());
+        }
+        r
     }
 }
 
@@ -247,7 +275,7 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
-impl FromRequestParts<AppState> for Admin {
+impl FromRequestParts<AppState> for Session {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
@@ -262,12 +290,25 @@ impl FromRequestParts<AppState> for Admin {
             })
             .ok_or_else(ApiError::unauthorized)?;
         let data = jsonwebtoken::decode::<Claims>(&token, &jsonwebtoken::DecodingKey::from_secret(state.cfg.jwt_secret.as_bytes()), &jsonwebtoken::Validation::default()).map_err(|_| ApiError::unauthorized())?;
-        let row: Option<(String, String, String, Uuid)> = sqlx::query_as("SELECT role, status, email, org_id FROM users WHERE id = $1").bind(data.claims.sub).fetch_optional(&state.db).await?;
-        let (role, status, email, org) = row.ok_or_else(ApiError::unauthorized)?;
+        let row: Option<(String, String, String, Uuid, bool)> = sqlx::query_as("SELECT role, status, email, org_id, must_change_password FROM users WHERE id = $1").bind(data.claims.sub).fetch_optional(&state.db).await?;
+        let (role, status, email, org, must_change) = row.ok_or_else(ApiError::unauthorized)?;
         if status != "active" {
             return Err(ApiError::unauthorized());
         }
-        Ok(Admin { user_id: data.claims.sub, org_id: org, role: Role::parse(&role), email })
+        let ip = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| crate::login_guard::client_ip(&state.cfg, &parts.headers, &c.0).to_string());
+        Ok(Session { admin: Admin { user_id: data.claims.sub, org_id: org, role: Role::parse(&role), email, ip }, must_change_password: must_change && !data.claims.sso })
+    }
+}
+
+impl FromRequestParts<AppState> for Admin {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let s = Session::from_request_parts(parts, state).await?;
+        if s.must_change_password {
+            return Err(ApiError::forbidden("ganti password dulu sebelum melanjutkan").with_code("password_change_required"));
+        }
+        Ok(s.admin)
     }
 }
 

@@ -72,6 +72,21 @@ pub fn verify_password(pw: &str, hash: &str) -> bool {
     PasswordHash::new(hash).map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok()).unwrap_or(false)
 }
 
+/// Verifikasi Argon2id di thread pool blocking agar tidak menahan task routing.
+pub async fn verify_password_blocking(pw: &str, hash: &str) -> bool {
+    let (pw, hash) = (pw.to_string(), hash.to_string());
+    tokio::task::spawn_blocking(move || verify_password(&pw, &hash)).await.unwrap_or(false)
+}
+
+/// Hash Argon2id di thread pool blocking.
+pub async fn hash_password_blocking(pw: &str) -> String {
+    let pw = pw.to_string();
+    tokio::task::spawn_blocking(move || hash_password(&pw)).await.expect("argon2")
+}
+
+/// Hash tiruan supaya email yang tidak terdaftar memakan waktu verifikasi yang sama.
+pub static DUMMY_HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hash_password(&random_token(16)));
+
 pub fn random_token(len: usize) -> String {
     let mut b = vec![0u8; len];
     rand::thread_rng().fill(&mut b[..]);

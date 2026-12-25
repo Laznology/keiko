@@ -8,6 +8,7 @@ pub mod config;
 pub mod crypto;
 pub mod executor;
 pub mod fusion;
+pub mod login_guard;
 pub mod logs;
 pub mod mcp;
 pub mod pipeline;
@@ -124,6 +125,9 @@ pub fn spawn_background(state: AppState) {
                         tracing::info!(deleted = n, "log lama dihapus");
                     }
                 }
+            }
+            if let Err(e) = login_guard::purge(&state.db).await {
+                tracing::warn!(error = %e, "pembersihan hitungan login gagal");
             }
             let soon = chrono::Utc::now() + chrono::Duration::minutes(10);
             let expiring: Vec<state::Connection> = state.rt().connections.values().flatten().filter(|c| c.auth_type == "oauth" && c.refresh_token.is_some() && c.token_expires_at.map(|t| t < soon).unwrap_or(false)).cloned().collect();

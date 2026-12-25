@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::auth::{Admin, ApiError, Role};
-use crate::crypto::{hash_password, random_token};
+use crate::crypto::{hash_password_blocking, random_token};
+use crate::login_guard;
 use crate::state::AppState;
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -20,11 +21,12 @@ pub struct UserRow {
     pub auth_provider: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub last_login_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub locked_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 pub async fn list_users(State(s): State<AppState>, a: Admin) -> Result<Json<Vec<UserRow>>, ApiError> {
     a.require(Role::Viewer)?;
-    let rows = sqlx::query_as::<_, UserRow>("SELECT id, email, name, role, status, auth_provider, created_at, last_login_at FROM users WHERE org_id = $1 ORDER BY created_at").bind(a.org_id).fetch_all(&s.db).await?;
+    let rows = sqlx::query_as::<_, UserRow>("SELECT u.id, u.email, u.name, u.role, u.status, u.auth_provider, u.created_at, u.last_login_at, t.locked_until FROM users u LEFT JOIN login_throttle t ON t.key = 'email:' || u.email AND t.locked_until > now() WHERE u.org_id = $1 ORDER BY u.created_at").bind(a.org_id).fetch_all(&s.db).await?;
     Ok(Json(rows))
 }
 
@@ -59,17 +61,17 @@ pub async fn create_user(State(s): State<AppState>, a: Admin, Json(r): Json<NewU
     if !r.email.contains('@') {
         return Err(ApiError::bad("email tidak valid"));
     }
-    let temp = r.password.clone().unwrap_or_else(|| random_token(8));
-    if temp.len() < 10 && r.password.is_some() {
-        return Err(ApiError::bad("password minimal 10 karakter"));
+    if let Some(p) = &r.password {
+        login_guard::check_policy(&s.rt().settings, r.email.trim(), p)?;
     }
+    let temp = r.password.clone().unwrap_or_else(|| random_token(8));
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, org_id, email, name, password_hash, role, must_change_password) VALUES ($1,$2,$3,$4,$5,$6,true)")
         .bind(id)
         .bind(a.org_id)
         .bind(r.email.trim().to_lowercase())
         .bind(&r.name)
-        .bind(hash_password(&temp))
+        .bind(hash_password_blocking(&temp).await)
         .bind(role.as_str())
         .execute(&s.db)
         .await?;
@@ -129,13 +131,30 @@ pub async fn delete_user(State(s): State<AppState>, a: Admin, Path(id): Path<Uui
 
 pub async fn reset_password(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid>) -> Result<Json<Value>, ApiError> {
     a.require(Role::Admin)?;
+    let email = manageable(&s, &a, id).await?;
     let temp = random_token(8);
-    let r = sqlx::query("UPDATE users SET password_hash = $3, must_change_password = true WHERE id = $1 AND org_id = $2").bind(id).bind(a.org_id).bind(hash_password(&temp)).execute(&s.db).await?;
-    if r.rows_affected() == 0 {
-        return Err(ApiError::not_found());
-    }
-    super::audit(&s, &a, "user.reset_password", &id.to_string(), json!({})).await;
+    sqlx::query("UPDATE users SET password_hash = $2, must_change_password = true WHERE id = $1").bind(id).bind(hash_password_blocking(&temp).await).execute(&s.db).await?;
+    login_guard::clear(&s.db, &login_guard::email_key(&email)).await?;
+    super::audit(&s, &a, "user.reset_password", &id.to_string(), json!({"email": email})).await;
     Ok(Json(json!({"temporary_password": temp})))
+}
+
+/// Email pengguna bila `a` boleh mengelolanya: satu organisasi dan peran tidak lebih tinggi.
+async fn manageable(s: &AppState, a: &Admin, id: Uuid) -> Result<String, ApiError> {
+    let (email, role): (String, String) = sqlx::query_as("SELECT email, role FROM users WHERE id = $1 AND org_id = $2").bind(id).bind(a.org_id).fetch_optional(&s.db).await?.ok_or_else(ApiError::not_found)?;
+    if Role::parse(&role) > a.role {
+        return Err(ApiError::forbidden("tidak bisa mengubah pengguna dengan peran lebih tinggi"));
+    }
+    Ok(email)
+}
+
+/// Buka akun yang terkunci karena terlalu banyak gagal login.
+pub async fn unlock_user(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let email = manageable(&s, &a, id).await?;
+    login_guard::clear(&s.db, &login_guard::email_key(&email)).await?;
+    super::audit(&s, &a, "user.unlock", &id.to_string(), json!({"email": email})).await;
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -170,6 +189,7 @@ pub async fn create_team(State(s): State<AppState>, a: Admin, Json(r): Json<NewT
 pub async fn update_team(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid>, Json(r): Json<NewTeam>) -> Result<Json<Value>, ApiError> {
     a.require(Role::Admin)?;
     sqlx::query("UPDATE teams SET name = $3, description = $4 WHERE id = $1 AND org_id = $2").bind(id).bind(a.org_id).bind(&r.name).bind(&r.description).execute(&s.db).await?;
+    super::audit(&s, &a, "team.update", &id.to_string(), json!({"name": r.name})).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -217,6 +237,7 @@ pub async fn add_member(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid
 pub async fn remove_member(State(s): State<AppState>, a: Admin, Path((id, uid)): Path<(Uuid, Uuid)>) -> Result<Json<Value>, ApiError> {
     a.require(Role::Admin)?;
     sqlx::query("DELETE FROM team_members WHERE team_id = $1 AND user_id = $2").bind(id).bind(uid).execute(&s.db).await?;
+    super::audit(&s, &a, "team.member_remove", &id.to_string(), json!({"user_id": uid})).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -253,5 +274,6 @@ pub async fn create_project(State(s): State<AppState>, a: Admin, Json(r): Json<N
 pub async fn delete_project(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid>) -> Result<Json<Value>, ApiError> {
     a.require(Role::Admin)?;
     sqlx::query("DELETE FROM projects WHERE id = $1 AND org_id = $2").bind(id).bind(a.org_id).execute(&s.db).await?;
+    super::audit(&s, &a, "project.delete", &id.to_string(), json!({})).await;
     Ok(Json(json!({"ok": true})))
 }

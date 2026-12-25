@@ -116,21 +116,40 @@ async fn setup() -> Env {
     sqlx::query(&format!("CREATE DATABASE {name}")).execute(&pool).await.unwrap();
     let mut u = url::Url::parse(&admin_url).unwrap();
     u.set_path(&name);
+    let (mock, mock_state) = spawn_mock().await;
     let cfg = Config::for_tests(u.as_str());
     let (state, _) = nr_gateway::build_state(cfg, None).await.unwrap();
     let app = nr_gateway::build_router(state);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
-    let (mock, mock_state) = spawn_mock().await;
     let http = reqwest::Client::new();
     let gw = format!("http://{addr}");
     let r: Value = http.post(format!("{gw}/admin/api/auth/login")).json(&json!({"email": "admin@test.local", "password": "admin-pass-123"})).send().await.unwrap().json().await.unwrap();
     let admin = r["token"].as_str().expect("login admin").to_string();
-    Env { gw, mock, mock_state, admin, http }
+    let e = Env { gw, mock, mock_state, admin, http };
+    e.change_password(&e.admin, "admin-pass-123", "kuda-laut-biru-7").await;
+    e
 }
 
 impl Env {
+    async fn login(&self, email: &str, password: &str) -> reqwest::Response {
+        self.http.post(format!("{}/admin/api/auth/login", self.gw)).json(&json!({"email": email, "password": password})).send().await.unwrap()
+    }
+    async fn try_change_password(&self, token: &str, old: &str, new: &str) -> reqwest::Response {
+        self.http.post(format!("{}/admin/api/auth/change-password", self.gw)).bearer_auth(token).json(&json!({"current_password": old, "new_password": new})).send().await.unwrap()
+    }
+    async fn change_password(&self, token: &str, old: &str, new: &str) {
+        assert_eq!(self.try_change_password(token, old, new).await.status(), 200);
+    }
+    /// Buat pengguna yang sudah mengganti password awalnya. Mengembalikan (id, token).
+    async fn user(&self, email: &str, role: &str) -> (String, String) {
+        let u = self.admin_post("/users", json!({"email": email, "role": role, "password": "password-panjang-1"})).await;
+        let r: Value = self.login(email, "password-panjang-1").await.json().await.unwrap();
+        let tok = r["token"].as_str().unwrap().to_string();
+        self.change_password(&tok, "password-panjang-1", "password-panjang-2").await;
+        (u["id"].as_str().unwrap().to_string(), tok)
+    }
     async fn admin_post(&self, path: &str, body: Value) -> Value {
         let r = self.http.post(format!("{}/admin/api{path}", self.gw)).bearer_auth(&self.admin).json(&body).send().await.unwrap();
         let st = r.status();
@@ -390,10 +409,7 @@ async fn mcp_gateway_policy_and_audit() {
 #[tokio::test]
 async fn user_management_rbac() {
     let e = setup().await;
-    let u = e.admin_post("/users", json!({"email": "anggota@test.local", "name": "Anggota", "role": "member", "password": "password-panjang-1"})).await;
-    assert!(u["id"].is_string());
-    let r: Value = e.http.post(format!("{}/admin/api/auth/login", e.gw)).json(&json!({"email": "anggota@test.local", "password": "password-panjang-1"})).send().await.unwrap().json().await.unwrap();
-    let tok = r["token"].as_str().unwrap().to_string();
+    let (_, tok) = e.user("anggota@test.local", "member").await;
     let r = e.http.post(format!("{}/admin/api/connections", e.gw)).bearer_auth(&tok).json(&json!({"provider_id": "openai", "name": "x", "api_key": "k"})).send().await.unwrap();
     assert_eq!(r.status(), 403);
     let r = e.http.post(format!("{}/admin/api/users", e.gw)).bearer_auth(&tok).json(&json!({"email": "x@y.z", "role": "admin"})).send().await.unwrap();
@@ -405,8 +421,110 @@ async fn user_management_rbac() {
     assert_eq!(mine.as_array().unwrap().len(), 1, "member hanya melihat key miliknya");
     let audit = e.admin_get("/audit").await;
     assert!(audit.as_array().unwrap().iter().any(|a| a["action"] == "user.create"));
-    let r = e.http.post(format!("{}/admin/api/auth/login", e.gw)).json(&json!({"email": "anggota@test.local", "password": "salah"})).send().await.unwrap();
-    assert_eq!(r.status(), 401);
+    assert_eq!(e.login("anggota@test.local", "salah").await.status(), 401);
+}
+
+#[tokio::test]
+async fn login_lockout_unlock_and_audit() {
+    let e = setup().await;
+    let (id, _) = e.user("budi@test.local", "member").await;
+    for _ in 0..4 {
+        assert_eq!(e.login("budi@test.local", "salah").await.status(), 401);
+    }
+    assert_eq!(e.login("BUDI@test.local ", "password-panjang-2").await.status(), 200, "sukses sebelum batas mengosongkan hitungan");
+    for _ in 0..5 {
+        assert_eq!(e.login("budi@test.local", "salah").await.status(), 401);
+    }
+    let r = e.login("budi@test.local", "password-panjang-2").await;
+    assert_eq!(r.status(), 429, "password benar pun ditolak selama terkunci");
+    let wait: i64 = r.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=900).contains(&wait));
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "locked");
+    let users = e.admin_get("/users").await;
+    let budi = users.as_array().unwrap().iter().find(|u| u["id"] == id.as_str()).unwrap();
+    assert!(budi["locked_until"].is_string());
+
+    e.admin_post(&format!("/users/{id}/unlock"), json!({})).await;
+    assert_eq!(e.login("budi@test.local", "password-panjang-2").await.status(), 200);
+
+    let audit = e.admin_get("/audit?action=auth.&q=budi").await;
+    let rows = audit.as_array().unwrap();
+    assert!(rows.iter().all(|a| a["action"].as_str().unwrap().starts_with("auth.") && a["ip"] == "127.0.0.1"));
+    assert_eq!(rows.iter().filter(|a| a["action"] == "auth.locked").count(), 1);
+    assert_eq!(rows.iter().filter(|a| a["action"] == "auth.login_failed").count(), 9);
+}
+
+#[tokio::test]
+async fn unknown_email_locks_like_a_real_one_and_parallel_guesses_count() {
+    let e = setup().await;
+    let tries = futures::future::join_all((0..12).map(|_| e.login("tidak-ada@test.local", "x"))).await;
+    let refused = tries.iter().filter(|r| r.status() == 401).count();
+    assert_eq!(refused, 5, "hanya lima tebakan yang sampai ke verifikasi password");
+    assert_eq!(e.login("tidak-ada@test.local", "x").await.status(), 429);
+}
+
+#[tokio::test]
+async fn one_ip_cannot_spray_many_accounts() {
+    let e = setup().await;
+    let spray = |ip: &'static str, n: usize| {
+        let (http, url) = (e.http.clone(), format!("{}/admin/api/auth/login", e.gw));
+        async move { http.post(url).header("x-forwarded-for", ip).json(&json!({"email": format!("korban{n}@test.local"), "password": "x"})).send().await.unwrap().status() }
+    };
+    for n in 0..50 {
+        assert_eq!(spray("203.0.113.7", n).await, 401);
+    }
+    assert_eq!(spray("203.0.113.7", 99).await, 429);
+    assert_eq!(spray("203.0.113.8", 99).await, 401, "IP lain tidak ikut terkunci");
+}
+
+#[tokio::test]
+async fn first_password_must_be_changed_and_policy_applies() {
+    let e = setup().await;
+    let u = e.admin_post("/users", json!({"email": "sari@test.local", "role": "admin"})).await;
+    let temp = u["temporary_password"].as_str().unwrap().to_string();
+    let r: Value = e.login("sari@test.local", &temp).await.json().await.unwrap();
+    assert_eq!(r["user"]["must_change_password"], true);
+    let tok = r["token"].as_str().unwrap().to_string();
+    let get = |p: &'static str| e.http.get(format!("{}/admin/api{p}", e.gw)).bearer_auth(&tok).send();
+    let blocked = get("/users").await.unwrap();
+    assert_eq!(blocked.status(), 403);
+    assert_eq!(blocked.json::<Value>().await.unwrap()["error"]["code"], "password_change_required");
+    assert_eq!(get("/auth/me").await.unwrap().status(), 200);
+
+    let code = |r: reqwest::Response| async { r.json::<Value>().await.unwrap()["error"]["code"].as_str().unwrap_or("").to_string() };
+    assert_eq!(code(e.try_change_password(&tok, &temp, "pendek").await).await, "password_too_short");
+    assert_eq!(code(e.try_change_password(&tok, &temp, "Password123!").await).await, "password_common");
+    assert_eq!(code(e.try_change_password(&tok, "bukan-ini", "kuda laut biru 7").await).await, "password_wrong");
+    e.change_password(&tok, &temp, "kuda laut biru 7").await;
+    assert_eq!(get("/users").await.unwrap().status(), 200);
+    assert_eq!(code(e.try_change_password(&tok, "kuda laut biru 7", &temp).await).await, "password_reused");
+}
+
+#[tokio::test]
+async fn admin_cannot_take_over_an_owner() {
+    let e = setup().await;
+    let (_, admin) = e.user("admin2@test.local", "admin").await;
+    let me = e.admin_get("/auth/me").await;
+    let owner = me["id"].as_str().unwrap();
+    for action in ["reset-password", "unlock"] {
+        let r = e.http.post(format!("{}/admin/api/users/{owner}/{action}", e.gw)).bearer_auth(&admin).send().await.unwrap();
+        assert_eq!(r.status(), 403, "{action}");
+    }
+}
+
+#[tokio::test]
+async fn settings_validate_theme_and_login_limits() {
+    let e = setup().await;
+    let base = e.admin_get("/settings").await;
+    let put = |patch: Value| {
+        let mut b = base.clone();
+        b.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+        e.http.put(format!("{}/admin/api/settings", e.gw)).bearer_auth(&e.admin).json(&b).send()
+    };
+    assert_eq!(put(json!({"theme_signals": ["red", "#3b82f6", "#ff8a5b"]})).await.unwrap().status(), 400);
+    assert_eq!(put(json!({"login_max_attempts": 0})).await.unwrap().status(), 400);
+    assert_eq!(put(json!({"theme_signals": ["#00ffaa", "#3b82f6", "#ff8a5b"]})).await.unwrap().status(), 200);
+    assert_eq!(e.admin_get("/settings").await["theme_signals"][0], "#00ffaa");
 }
 
 #[tokio::test]

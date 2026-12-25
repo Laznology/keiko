@@ -26,6 +26,10 @@ pub struct Config {
     pub max_body_bytes: usize,
     pub upstream_timeout_secs: u64,
     pub cors_origins: Vec<String>,
+    /// Secret bersama dengan dashboard; tanpa ini `X-Forwarded-For` dari dashboard diabaikan.
+    pub proxy_secret: Option<String>,
+    /// Server OAuth OpenAI untuk login akun ChatGPT.
+    pub openai_auth_url: String,
 }
 
 fn var(k: &str, d: &str) -> String {
@@ -57,6 +61,8 @@ impl Config {
             max_body_bytes: var("NR_MAX_BODY_MB", "128").parse::<usize>().unwrap_or(128) * 1024 * 1024,
             upstream_timeout_secs: var("NR_UPSTREAM_TIMEOUT_SECS", "600").parse().unwrap_or(600),
             cors_origins: var("NR_CORS_ORIGINS", "http://localhost:3000").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            proxy_secret: opt("NR_PROXY_SECRET"),
+            openai_auth_url: "https://auth.openai.com".into(),
         }
     }
 

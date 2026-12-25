@@ -1,15 +1,17 @@
 //! Login password, profil, ganti password, dan SSO OpenID Connect (authorization code).
 
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::net::SocketAddr;
 use uuid::Uuid;
 
-use crate::auth::{issue_jwt, Admin, ApiError, Role};
-use crate::crypto::{hash_password, random_token, verify_password};
+use crate::auth::{issue_jwt, ApiError, Role, Session};
+use crate::crypto::{hash_password_blocking, random_token, verify_password_blocking, DUMMY_HASH};
+use crate::login_guard::{self, Attempt};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -20,28 +22,44 @@ pub struct LoginReq {
 
 type LoginRow = (Uuid, Uuid, String, Option<String>, String, String, bool);
 
-pub async fn login(State(s): State<AppState>, Json(r): Json<LoginReq>) -> Result<Json<Value>, ApiError> {
-    let row: Option<LoginRow> = sqlx::query_as("SELECT id, org_id, role, password_hash, status, name, must_change_password FROM users WHERE email = $1")
-        .bind(r.email.trim().to_lowercase())
-        .fetch_optional(&s.db)
-        .await?;
-    let Some((id, org, role, hash, status, name, must_change)) = row else {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        return Err(ApiError::new(axum::http::StatusCode::UNAUTHORIZED, "email atau password salah"));
-    };
-    if status != "active" || !hash.as_deref().map(|h| verify_password(&r.password, h)).unwrap_or(false) {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        return Err(ApiError::new(axum::http::StatusCode::UNAUTHORIZED, "email atau password salah"));
+pub async fn login(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(r): Json<LoginReq>) -> Result<Json<Value>, ApiError> {
+    let email = r.email.trim().to_lowercase();
+    if email.is_empty() || email.len() > 320 {
+        return Err(ApiError::bad("email tidak valid"));
     }
+    let ip = login_guard::client_ip(&s.cfg, &headers, &peer);
+    let ip_text = ip.to_string();
+    let settings = s.rt().settings.clone();
+    let by_ip = Attempt::ip(&s.db, &settings, &ip).await?;
+    let by_email = Attempt::account(&s.db, &settings, login_guard::email_key(&email)).await?;
+
+    let row: Option<LoginRow> = sqlx::query_as("SELECT id, org_id, role, password_hash, status, name, must_change_password FROM users WHERE email = $1").bind(&email).fetch_optional(&s.db).await?;
+    let hash = row.as_ref().and_then(|u| u.3.as_deref()).unwrap_or(&DUMMY_HASH);
+    let matches = verify_password_blocking(&r.password, hash).await;
+    let actor = row.as_ref().map(|u| u.0);
+    let Some((id, org, role, _, _, name, must_change)) = row.filter(|u| matches && u.3.is_some() && u.4 == "active") else {
+        super::record(&s, actor, "auth.login_failed", &email, json!({}), Some(&ip_text)).await;
+        let ip_locked = by_ip.fail(&s.db).await?;
+        if by_email.fail(&s.db).await? {
+            super::record(&s, actor, "auth.locked", &email, json!({"scope": "account", "minutes": settings.login_lockout_minutes}), Some(&ip_text)).await;
+        }
+        if ip_locked {
+            super::record(&s, None, "auth.locked", &ip_text, json!({"scope": "ip", "minutes": settings.login_lockout_minutes}), Some(&ip_text)).await;
+        }
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "email atau password salah").with_code("invalid_credentials"));
+    };
+    by_email.clear(&s.db).await?;
+    by_ip.release(&s.db).await?;
     sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1").bind(id).execute(&s.db).await?;
-    let token = issue_jwt(&s.cfg.jwt_secret, id, org, Role::parse(&role), 12);
-    Ok(Json(json!({"token": token, "user": {"id": id, "email": r.email.to_lowercase(), "name": name, "role": role, "org_id": org, "must_change_password": must_change}})))
+    super::record(&s, Some(id), "auth.login", &email, json!({"method": "password"}), Some(&ip_text)).await;
+    let token = issue_jwt(&s.cfg.jwt_secret, id, org, Role::parse(&role), 12, false);
+    Ok(Json(json!({"token": token, "user": {"id": id, "email": email, "name": name, "role": role, "org_id": org, "must_change_password": must_change}})))
 }
 
-pub async fn me(State(s): State<AppState>, a: Admin) -> Result<Json<Value>, ApiError> {
-    let (name, must_change, provider): (String, bool, String) = sqlx::query_as("SELECT name, must_change_password, auth_provider FROM users WHERE id = $1").bind(a.user_id).fetch_one(&s.db).await?;
+pub async fn me(State(s): State<AppState>, Session { admin: a, must_change_password: must_change }: Session) -> Result<Json<Value>, ApiError> {
+    let (name, provider): (String, String) = sqlx::query_as("SELECT name, auth_provider FROM users WHERE id = $1").bind(a.user_id).fetch_one(&s.db).await?;
     let warnings = if a.role >= Role::Admin { s.cfg.insecure_defaults() } else { vec![] };
-    Ok(Json(json!({"id": a.user_id, "email": a.email, "name": name, "role": a.role.as_str(), "org_id": a.org_id, "must_change_password": must_change, "auth_provider": provider, "insecure_defaults": warnings})))
+    Ok(Json(json!({"id": a.user_id, "email": a.email, "name": name, "role": a.role.as_str(), "org_id": a.org_id, "must_change_password": must_change, "password_min_length": s.rt().settings.password_min_length, "auth_provider": provider, "insecure_defaults": warnings})))
 }
 
 #[derive(Deserialize)]
@@ -50,15 +68,18 @@ pub struct ChangePw {
     pub new_password: String,
 }
 
-pub async fn change_password(State(s): State<AppState>, a: Admin, Json(r): Json<ChangePw>) -> Result<Json<Value>, ApiError> {
-    if r.new_password.len() < 10 {
-        return Err(ApiError::bad("password baru minimal 10 karakter"));
-    }
+pub async fn change_password(State(s): State<AppState>, Session { admin: a, .. }: Session, Json(r): Json<ChangePw>) -> Result<Json<Value>, ApiError> {
+    let settings = s.rt().settings.clone();
+    login_guard::check_policy(&settings, &a.email, &r.new_password)?;
+    let attempt = Attempt::account(&s.db, &settings, login_guard::change_key(a.user_id)).await?;
     let (hash,): (Option<String>,) = sqlx::query_as("SELECT password_hash FROM users WHERE id = $1").bind(a.user_id).fetch_one(&s.db).await?;
-    if !hash.as_deref().map(|h| verify_password(&r.current_password, h)).unwrap_or(false) {
-        return Err(ApiError::bad("password saat ini salah"));
+    if !verify_password_blocking(&r.current_password, hash.as_deref().unwrap_or(&DUMMY_HASH)).await {
+        attempt.fail(&s.db).await?;
+        return Err(ApiError::bad("password saat ini salah").with_code("password_wrong"));
     }
-    sqlx::query("UPDATE users SET password_hash = $2, must_change_password = false WHERE id = $1").bind(a.user_id).bind(hash_password(&r.new_password)).execute(&s.db).await?;
+    attempt.clear(&s.db).await?;
+    let new_hash = hash_password_blocking(&r.new_password).await;
+    login_guard::set_password(&s.db, &settings, a.user_id, hash.as_deref(), new_hash, &r.new_password).await?;
     super::audit(&s, &a, "user.change_password", &a.user_id.to_string(), json!({})).await;
     Ok(Json(json!({"ok": true})))
 }
@@ -97,7 +118,7 @@ pub struct Callback {
 }
 
 /// Callback SSO: tukar code, ambil userinfo, provision pengguna, redirect ke dashboard dengan token.
-pub async fn oidc_callback(State(s): State<AppState>, Query(q): Query<Callback>) -> Result<Response, ApiError> {
+pub async fn oidc_callback(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Query(q): Query<Callback>) -> Result<Response, ApiError> {
     let r = sqlx::query("DELETE FROM settings WHERE key = $1").bind(format!("oidc_state:{}", q.state)).execute(&s.db).await?;
     if r.rows_affected() == 0 {
         return Err(ApiError::bad("state OIDC tidak valid"));
@@ -142,6 +163,8 @@ pub async fn oidc_callback(State(s): State<AppState>, Query(q): Query<Callback>)
             (id, org, role.as_str().to_string())
         }
     };
-    let token = issue_jwt(&s.cfg.jwt_secret, id, org, Role::parse(&role), 12);
+    let ip = login_guard::client_ip(&s.cfg, &headers, &peer).to_string();
+    super::record(&s, Some(id), "auth.login", &email, json!({"method": "oidc"}), Some(&ip)).await;
+    let token = issue_jwt(&s.cfg.jwt_secret, id, org, Role::parse(&role), 12, true);
     Ok(Redirect::to(&format!("{}/login/callback#token={}", s.cfg.dashboard_url.trim_end_matches('/'), token)).into_response())
 }

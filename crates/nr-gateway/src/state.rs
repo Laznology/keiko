@@ -38,6 +38,38 @@ pub struct Settings {
     pub oidc_auto_provision: bool,
     pub oidc_default_role: String,
     pub oidc_allowed_domains: Vec<String>,
+    /// Jumlah gagal login per akun sebelum dikunci.
+    pub login_max_attempts: i32,
+    pub login_lockout_minutes: i32,
+    pub password_min_length: i32,
+    /// Berapa password lama yang tidak boleh dipakai ulang, di luar password saat ini.
+    pub password_history: i32,
+    /// Tiga warna sinyal dashboard (`#rrggbb`): trafik, aksi dan token, biaya.
+    pub theme_signals: [String; 3],
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !matches!(self.account_strategy.as_str(), "fill-first" | "round-robin") {
+            return Err("account_strategy harus fill-first atau round-robin");
+        }
+        if !(3..=20).contains(&self.login_max_attempts) {
+            return Err("login_max_attempts harus 3 sampai 20");
+        }
+        if !(1..=1440).contains(&self.login_lockout_minutes) {
+            return Err("login_lockout_minutes harus 1 sampai 1440");
+        }
+        if !(8..=128).contains(&self.password_min_length) {
+            return Err("password_min_length harus 8 sampai 128");
+        }
+        if !(0..=24).contains(&self.password_history) {
+            return Err("password_history harus 0 sampai 24");
+        }
+        if !self.theme_signals.iter().all(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err("theme_signals harus tiga warna berformat #rrggbb");
+        }
+        Ok(())
+    }
 }
 
 impl Default for Settings {
@@ -58,6 +90,11 @@ impl Default for Settings {
             oidc_auto_provision: true,
             oidc_default_role: "member".into(),
             oidc_allowed_domains: vec![],
+            login_max_attempts: 5,
+            login_lockout_minutes: 15,
+            password_min_length: 12,
+            password_history: 5,
+            theme_signals: ["#22d3ee".into(), "#3b82f6".into(), "#ff8a5b".into()],
         }
     }
 }
@@ -258,7 +295,7 @@ pub async fn load_runtime(db: &PgPool, crypto: &Crypto) -> anyhow::Result<Runtim
             token_expires_at: c.token_expires_at,
             oauth_token_url: c.oauth_token_url,
             oauth_client_id: c.oauth_client_id,
-            base_url_override: c.base_url_override,
+            base_url_override: c.base_url_override.filter(|u| !u.is_empty()),
             extra_headers: json_map(&c.extra_headers),
             proxy_url: c.proxy_url,
             priority: c.priority,

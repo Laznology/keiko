@@ -27,6 +27,7 @@ pub fn router() -> Router<AppState> {
         .route("/users", get(org::list_users).post(org::create_user))
         .route("/users/{id}", patch(org::update_user).delete(org::delete_user))
         .route("/users/{id}/reset-password", post(org::reset_password))
+        .route("/users/{id}/unlock", post(org::unlock_user))
         .route("/teams", get(org::list_teams).post(org::create_team))
         .route("/teams/{id}", patch(org::update_team).delete(org::delete_team))
         .route("/teams/{id}/members", get(org::list_members).post(org::add_member))
@@ -71,14 +72,23 @@ pub fn router() -> Router<AppState> {
 
 /// Catat aksi admin ke audit log.
 pub async fn audit(state: &AppState, who: &Admin, action: &str, target: &str, details: Value) {
-    let _ = sqlx::query("INSERT INTO audit_logs (id, actor_user_id, action, target, details) VALUES ($1, $2, $3, $4, $5)")
+    record(state, Some(who.user_id), action, target, details, who.ip.as_deref()).await;
+}
+
+/// Catat peristiwa yang belum tentu punya pengguna, misalnya login gagal.
+pub async fn record(state: &AppState, actor: Option<Uuid>, action: &str, target: &str, details: Value, ip: Option<&str>) {
+    let r = sqlx::query("INSERT INTO audit_logs (id, actor_user_id, action, target, details, ip) VALUES ($1, $2, $3, $4, $5, $6)")
         .bind(Uuid::new_v4())
-        .bind(who.user_id)
+        .bind(actor)
         .bind(action)
         .bind(target)
         .bind(details)
+        .bind(ip)
         .execute(&state.db)
         .await;
+    if let Err(e) = r {
+        tracing::error!(error = %e, action, "gagal menulis audit log");
+    }
 }
 
 /// Buat organisasi dan owner pertama bila database masih kosong.

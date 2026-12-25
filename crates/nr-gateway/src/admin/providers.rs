@@ -285,6 +285,7 @@ pub async fn delete_node(State(s): State<AppState>, a: Admin, Path(id): Path<Str
     a.require(Role::Admin)?;
     sqlx::query("DELETE FROM provider_nodes WHERE id = $1").bind(&id).execute(&s.db).await?;
     reload_rt(&s).await?;
+    super::audit(&s, &a, "provider_node.delete", &id, json!({})).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -349,6 +350,7 @@ pub async fn delete_custom_model(State(s): State<AppState>, a: Admin, Path((p, m
     a.require(Role::Admin)?;
     sqlx::query("DELETE FROM custom_models WHERE provider_id = $1 AND model_id = $2").bind(&p).bind(&m).execute(&s.db).await?;
     reload_rt(&s).await?;
+    super::audit(&s, &a, "custom_model.delete", &format!("{p}/{m}"), json!({})).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -459,6 +461,7 @@ pub async fn delete_pricing(State(s): State<AppState>, a: Admin, Path((p, m)): P
     a.require(Role::Admin)?;
     sqlx::query("DELETE FROM pricing_overrides WHERE provider_id = $1 AND model_id = $2").bind(&p).bind(&m).execute(&s.db).await?;
     reload_rt(&s).await?;
+    super::audit(&s, &a, "pricing.delete", &format!("{p}/{m}"), json!({})).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -478,6 +481,7 @@ pub async fn put_disabled(State(s): State<AppState>, a: Admin, Json(list): Json<
     }
     tx.commit().await?;
     reload_rt(&s).await?;
+    super::audit(&s, &a, "disabled_models.replace", "", json!({"models": list})).await;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -487,9 +491,7 @@ pub async fn get_settings(State(s): State<AppState>, _a: Admin) -> Json<Settings
 
 pub async fn put_settings(State(s): State<AppState>, a: Admin, Json(new): Json<Settings>) -> Result<Json<Settings>, ApiError> {
     a.require(Role::Admin)?;
-    if !matches!(new.account_strategy.as_str(), "fill-first" | "round-robin") {
-        return Err(ApiError::bad("account_strategy harus fill-first atau round-robin"));
-    }
+    new.validate().map_err(ApiError::bad)?;
     sqlx::query("INSERT INTO settings (key, value) VALUES ('global', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value").bind(json!(new)).execute(&s.db).await?;
     reload_rt(&s).await?;
     super::audit(&s, &a, "settings.update", "global", json!(new)).await;

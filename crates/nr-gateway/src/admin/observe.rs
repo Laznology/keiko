@@ -194,7 +194,7 @@ struct Bucket {
 
 pub async fn timeseries(State(s): State<AppState>, a: Admin, Query(q): Query<RangeQ>) -> Result<Json<Value>, ApiError> {
     let hours = q.hours.unwrap_or(24).clamp(1, 24 * 90) as i32;
-    let unit = if hours <= 48 { "hour" } else { "day" };
+    let unit = if hours <= 168 { "hour" } else { "day" };
     let sql = format!(
         "SELECT date_trunc('{unit}', created_at) AS bucket, count(*)::bigint AS requests, count(*) FILTER (WHERE status_code >= 400)::bigint AS errors,
                 COALESCE(sum(input_tokens),0)::bigint AS input_tokens, COALESCE(sum(output_tokens),0)::bigint AS output_tokens, COALESCE(sum(cache_read_tokens),0)::bigint AS cache_read_tokens,
@@ -342,11 +342,37 @@ pub struct AuditRow {
     action: String,
     target: String,
     details: Value,
+    ip: Option<String>,
 }
 
-pub async fn audit_logs(State(s): State<AppState>, a: Admin) -> Result<Json<Vec<AuditRow>>, ApiError> {
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    pub limit: Option<i64>,
+    pub before: Option<chrono::DateTime<chrono::Utc>>,
+    /// Awalan aksi, misalnya `auth.` untuk semua peristiwa login.
+    pub action: Option<String>,
+    pub q: Option<String>,
+}
+
+pub async fn audit_logs(State(s): State<AppState>, a: Admin, Query(q): Query<AuditQuery>) -> Result<Json<Vec<AuditRow>>, ApiError> {
     a.require(Role::Admin)?;
-    Ok(Json(sqlx::query_as::<_, AuditRow>("SELECT a.id, a.created_at, u.email AS actor_email, a.action, a.target, a.details FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_user_id WHERE u.org_id = $1 OR u.id IS NULL ORDER BY a.created_at DESC LIMIT 500").bind(a.org_id).fetch_all(&s.db).await?))
+    let rows = sqlx::query_as::<_, AuditRow>(
+        "SELECT a.id, a.created_at, u.email AS actor_email, a.action, a.target, a.details, a.ip
+         FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_user_id
+         WHERE (u.org_id = $1 OR u.id IS NULL)
+           AND ($2::timestamptz IS NULL OR a.created_at < $2)
+           AND ($3::text IS NULL OR starts_with(a.action, $3))
+           AND ($4::text IS NULL OR strpos(lower(concat_ws(' ', u.email, a.target, a.ip)), lower($4)) > 0)
+         ORDER BY a.created_at DESC LIMIT $5",
+    )
+    .bind(a.org_id)
+    .bind(q.before)
+    .bind(q.action.filter(|x| !x.is_empty()))
+    .bind(q.q.filter(|x| !x.is_empty()))
+    .bind(q.limit.unwrap_or(500).clamp(1, 1000))
+    .fetch_all(&s.db)
+    .await?;
+    Ok(Json(rows))
 }
 
 pub async fn system(State(s): State<AppState>, _a: Admin) -> Json<Value> {
