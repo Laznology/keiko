@@ -33,7 +33,9 @@ services:
       context: ./dashboard
     environment:
       GATEWAY_URL: http://gateway:20128
-      NR_COOKIE_SECURE: "false"
+      NR_COOKIE_SECURE: ${NR_COOKIE_SECURE:-false}
+      NR_PROXY_SECRET: ${NR_PROXY_SECRET:-}
+      PUBLIC_GATEWAY_URL: ${PUBLIC_GATEWAY_URL:-}
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:
