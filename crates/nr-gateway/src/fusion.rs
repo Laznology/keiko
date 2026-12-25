@@ -42,7 +42,7 @@ pub async fn call_openai(state: &AppState, ctx: &ReqCtx, model: &str, body: Valu
     };
     let mut attempts = vec![];
     let s = attempt_all(state, ctx, model, &cands, &Format::Openai, &body, false, budgets, &mut attempts).await.map_err(|f| f.message)?;
-    let v: Value = s.resp.json().await.map_err(|e| e.to_string())?;
+    let v = crate::executor::parse_body(&s.resp.bytes().await.map_err(|e| e.to_string())?)?;
     let up = if s.upstream_format == Format::Ollama { Format::Openai } else { s.upstream_format.clone() };
     let usage = translate::usage_from_response(&up, &v);
     let out = translate::response_to_openai(&up, v);

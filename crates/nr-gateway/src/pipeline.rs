@@ -544,9 +544,12 @@ async fn nonstream_response(state: AppState, ctx: ReqCtx, log: LogRecord, budget
     };
     let upstream_ms = s.sent_at.elapsed().as_millis() as i64;
     let raw = String::from_utf8_lossy(&bytes).to_string();
-    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        finalize(&state, &ctx, log, &budgets, Some(&s.cand), Usage::default(), extra_cost, 502, Some(raw), Some("respons upstream bukan JSON".into()), None, Some(upstream_ms)).await;
-        return error_response(&ctx, 502, "respons upstream bukan JSON");
+    let v = match executor::parse_body(&bytes) {
+        Ok(v) => v,
+        Err(msg) => {
+            finalize(&state, &ctx, log, &budgets, Some(&s.cand), Usage::default(), extra_cost, 502, Some(raw), Some(msg.clone()), None, Some(upstream_ms)).await;
+            return error_response(&ctx, 502, &msg);
+        }
     };
     let up_eff = if s.upstream_format == Format::Ollama { Format::Openai } else { s.upstream_format.clone() };
     let usage = translate::usage_from_response(&up_eff, &v);

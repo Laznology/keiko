@@ -8,8 +8,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{Json, Router};
+use axum::{Form, Json, Router};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -87,6 +88,43 @@ async fn mock_mcp(Json(b): Json<Value>) -> Response {
     r
 }
 
+/// Token OAuth tiruan. Tiap refresh token hanya berlaku sekali, seperti di OpenAI.
+async fn mock_openai_token(State(m): State<Mock>, Form(f): Form<HashMap<String, String>>) -> Response {
+    let get = |k: &str| f.get(k).cloned().unwrap_or_default();
+    m.bodies.lock().unwrap().push((format!("token:{}", get("grant_type")), json!(f)));
+    let grant = if get("grant_type") == "refresh_token" { get("refresh_token") } else { get("code") };
+    let (expires, n) = match grant.as_str() {
+        "ac_ok" => (3600, 1),
+        "ac_hampir_habis" => (1, 1),
+        "refresh-1" => {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            (3600, 2)
+        }
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "invalid_grant"}}))).into_response(),
+    };
+    let claims = json!({"email": "saya@contoh.id", "https://api.openai.com/auth": {"chatgpt_account_id": "acc-123"}});
+    let id_token = format!("e30.{}.x", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, claims.to_string()));
+    Json(json!({"access_token": format!("access-{n}"), "refresh_token": format!("refresh-{n}"), "id_token": id_token, "expires_in": expires})).into_response()
+}
+
+/// Backend Codex tiruan: menolak body di luar kontrak dan selalu menjawab SSE.
+async fn mock_codex(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) -> Response {
+    m.bodies.lock().unwrap().push((bearer(&h), b.clone()));
+    let valid = b["stream"] == true && b["store"] == false && b.get("max_output_tokens").is_none() && b.get("temperature").is_none() && h.get("chatgpt-account-id").is_some_and(|v| v == "acc-123");
+    if !valid {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "unsupported parameter"}}))).into_response();
+    }
+    let item = json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Halo dari Codex"}]});
+    let evs = [
+        json!({"type": "response.created", "response": {"id": "resp_1"}}),
+        json!({"type": "response.output_text.delta", "delta": "Halo dari Codex"}),
+        json!({"type": "response.output_item.done", "item": item}),
+        json!({"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "model": b["model"], "output": [], "usage": {"input_tokens": 9, "output_tokens": 4}}}),
+    ];
+    let s: String = evs.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect();
+    Response::builder().header("content-type", "text/event-stream").body(Body::from(s)).unwrap()
+}
+
 async fn spawn_mock() -> (String, Mock) {
     let m = Mock::default();
     let app = Router::new()
@@ -94,6 +132,8 @@ async fn spawn_mock() -> (String, Mock) {
         .route("/v1/messages", post(mock_claude))
         .route("/v1/embeddings", post(mock_embeddings))
         .route("/mcp", post(mock_mcp))
+        .route("/oauth/token", post(mock_openai_token))
+        .route("/codex/responses", post(mock_codex))
         .with_state(m.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -117,7 +157,8 @@ async fn setup() -> Env {
     let mut u = url::Url::parse(&admin_url).unwrap();
     u.set_path(&name);
     let (mock, mock_state) = spawn_mock().await;
-    let cfg = Config::for_tests(u.as_str());
+    let mut cfg = Config::for_tests(u.as_str());
+    cfg.openai_auth_url = mock.clone();
     let (state, _) = nr_gateway::build_state(cfg, None).await.unwrap();
     let app = nr_gateway::build_router(state);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -525,6 +566,80 @@ async fn settings_validate_theme_and_login_limits() {
     assert_eq!(put(json!({"login_max_attempts": 0})).await.unwrap().status(), 400);
     assert_eq!(put(json!({"theme_signals": ["#00ffaa", "#3b82f6", "#ff8a5b"]})).await.unwrap().status(), 200);
     assert_eq!(e.admin_get("/settings").await["theme_signals"][0], "#00ffaa");
+}
+
+impl Env {
+    /// Login ChatGPT sampai selesai. Mengembalikan respons `finish`.
+    async fn chatgpt(&self, code: &str, extra: Value) -> reqwest::Response {
+        let start = self.admin_post("/connections/chatgpt/start", json!({})).await;
+        let url = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
+        let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["redirect_uri"], "http://localhost:1455/auth/callback");
+        assert_eq!(q["code_challenge_method"], "S256");
+        let mut b = json!({"flow": start["flow"], "callback": format!("http://localhost:1455/auth/callback?code={code}&state={}", q["state"])});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        self.http.post(format!("{}/admin/api/connections/chatgpt/finish", self.gw)).bearer_auth(&self.admin).json(&b).send().await.unwrap()
+    }
+    async fn point_codex_at_mock(&self, id: &str) {
+        let r = self.http.patch(format!("{}/admin/api/connections/{id}", self.gw)).bearer_auth(&self.admin).json(&json!({"base_url_override": format!("{}/codex/responses", self.mock)})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    fn mock_calls(&self, name: &str) -> usize {
+        self.mock_state.bodies.lock().unwrap().iter().filter(|b| b.0 == name).count()
+    }
+}
+
+#[tokio::test]
+async fn chatgpt_sign_in_then_chat_through_codex() {
+    let e = setup().await;
+    let r = e.chatgpt("ac_salah", json!({})).await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "oauth_exchange_failed");
+    let r = e.chatgpt("ac_ok", json!({"flow": "rusak"})).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "oauth_flow_expired");
+
+    let done: Value = e.chatgpt("ac_ok", json!({})).await.json().await.unwrap();
+    assert_eq!(done["name"], "saya@contoh.id");
+    let sent = e.mock_state.bodies.lock().unwrap().last().unwrap().1.clone();
+    assert!(sent["code_verifier"].as_str().unwrap().len() >= 43);
+    let id = done["id"].as_str().unwrap();
+    e.point_codex_at_mock(id).await;
+
+    let t = e.admin_post(&format!("/connections/{id}/test"), json!({})).await;
+    assert_eq!(t["ok"], true, "{t}");
+    let k = e.key(json!({})).await;
+    let body = json!({"model": "cx/gpt-6-sol", "max_tokens": 50, "temperature": 0.1, "messages": [{"role": "system", "content": "singkat"}, {"role": "user", "content": "halo"}]});
+    let v: Value = e.http.post(format!("{}/v1/chat/completions", e.gw)).bearer_auth(&k).json(&body).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "Halo dari Codex", "{v}");
+    assert_eq!(v["usage"]["prompt_tokens"], 9);
+    let text = e.chat(&k, "cx/gpt-5.6-sol", true).await.text().await.unwrap();
+    assert!(text.contains("Halo dari Codex") && text.contains("[DONE]"), "{text}");
+
+    let again: Value = e.chatgpt("ac_ok", json!({"connection_id": id})).await.json().await.unwrap();
+    assert_eq!(again["id"], id);
+    assert_eq!(e.admin_get("/connections").await.as_array().unwrap().len(), 1, "login ulang tidak menambah akun");
+}
+
+#[tokio::test]
+async fn chatgpt_sign_in_needs_admin() {
+    let e = setup().await;
+    let (_, member) = e.user("anggota2@test.local", "member").await;
+    for path in ["start", "finish"] {
+        let r = e.http.post(format!("{}/admin/api/connections/chatgpt/{path}", e.gw)).bearer_auth(&member).json(&json!({"flow": "x", "callback": "x"})).send().await.unwrap();
+        assert_eq!(r.status(), 403);
+    }
+}
+
+#[tokio::test]
+async fn parallel_requests_refresh_a_rotating_token_once() {
+    let e = setup().await;
+    let done: Value = e.chatgpt("ac_hampir_habis", json!({})).await.json().await.unwrap();
+    e.point_codex_at_mock(done["id"].as_str().unwrap()).await;
+    let k = e.key(json!({})).await;
+    let all = futures::future::join_all((0..8).map(|_| e.chat(&k, "cx/gpt-5.6-sol", false))).await;
+    assert!(all.iter().all(|r| r.status() == 200));
+    assert_eq!(e.mock_calls("token:refresh_token"), 1);
+    assert_eq!(e.mock_calls("access-2"), 8, "semua request memakai token baru");
 }
 
 #[tokio::test]

@@ -4,10 +4,13 @@
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
 
 use nr_core::catalog::ProviderDef;
-use nr_core::translate::Format;
+use nr_core::translate::{responses, Format};
 
+use crate::codex;
 use crate::state::{AppStateInner, Connection};
 
 pub struct Target {
@@ -132,12 +135,28 @@ pub fn build(provider: &ProviderDef, conn: Option<&Connection>, model: &str, mut
     if stream && matches!(fmt, Format::Openai | Format::Ollama) {
         body["stream_options"] = json!({"include_usage": true});
     }
-    Ok(Target { url: endpoint_url(&base, &fmt, model, stream), headers: headers_for(provider, conn, &fmt, stream), body })
+    let mut headers = headers_for(provider, conn, &fmt, stream);
+    if provider.id == codex::PROVIDER {
+        body = codex::prepare(model, body);
+        for (k, v) in codex::headers(conn, &body) {
+            put(&mut headers, k, &v);
+        }
+    }
+    Ok(Target { url: endpoint_url(&base, &fmt, model, stream), headers, body })
+}
+
+/// Baca respons non-stream. Backend yang selalu menjawab SSE (Codex) dirangkai jadi satu
+/// objek Responses.
+pub fn parse_body(bytes: &[u8]) -> Result<Value, String> {
+    if let Ok(v) = serde_json::from_slice(bytes) {
+        return Ok(v);
+    }
+    responses::collect_stream(bytes).unwrap_or_else(|| Err("respons upstream bukan JSON".into()))
 }
 
 impl AppStateInner {
     /// Refresh token OAuth bila hampir kedaluwarsa. Mengembalikan koneksi terbaru.
-    pub async fn ensure_fresh(&self, conn: &Connection) -> Connection {
+    pub async fn ensure_fresh(self: &Arc<Self>, conn: &Connection) -> Connection {
         let needs = conn.auth_type == "oauth"
             && conn.refresh_token.is_some()
             && conn.oauth_token_url.is_some()
@@ -154,13 +173,33 @@ impl AppStateInner {
         }
     }
 
-    pub async fn refresh_oauth(&self, conn: &Connection) -> anyhow::Result<Connection> {
+    /// Tukar refresh token. Berjalan di task sendiri: refresh token sekali pakai akan hilang
+    /// bila klien memutus koneksi di tengah penukaran.
+    pub async fn refresh_oauth(self: &Arc<Self>, conn: &Connection) -> anyhow::Result<Connection> {
+        let (state, conn) = (self.clone(), conn.clone());
+        tokio::spawn(async move { state.refresh_locked(&conn).await }).await?
+    }
+
+    /// Kunci baris koneksi supaya refresh token yang sama tidak dipakai dua kali;
+    /// OpenAI mencabut seluruh sesi bila itu terjadi.
+    async fn refresh_locked(&self, conn: &Connection) -> anyhow::Result<Connection> {
         let url = conn.oauth_token_url.clone().ok_or_else(|| anyhow::anyhow!("oauth_token_url kosong"))?;
+        let mut tx = self.db.begin().await?;
+        let (secret, refresh, expires): (Option<String>, Option<String>, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as("SELECT secret_enc, refresh_token_enc, token_expires_at FROM provider_connections WHERE id = $1 FOR UPDATE").bind(conn.id).fetch_one(&mut *tx).await?;
+        let refresh = refresh.and_then(|r| self.crypto.decrypt(&r));
+        if refresh != conn.refresh_token {
+            let mut c = conn.clone();
+            c.secret = secret.and_then(|s| self.crypto.decrypt(&s));
+            c.refresh_token = refresh;
+            c.token_expires_at = expires;
+            return Ok(c);
+        }
         let mut form = vec![("grant_type", "refresh_token".to_string()), ("refresh_token", conn.refresh_token.clone().unwrap_or_default())];
         if let Some(cid) = &conn.oauth_client_id {
             form.push(("client_id", cid.clone()));
         }
-        let resp: Value = self.http.post(&url).form(&form).send().await?.error_for_status()?.json().await?;
+        let resp: Value = self.http.post(&url).timeout(Duration::from_secs(30)).form(&form).send().await?.error_for_status()?.json().await?;
         let access = resp.get("access_token").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("respons token tanpa access_token"))?.to_string();
         let refresh = resp.get("refresh_token").and_then(|v| v.as_str()).map(|s| s.to_string()).or(conn.refresh_token.clone());
         let exp = chrono::Utc::now() + chrono::Duration::seconds(resp.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600));
@@ -169,8 +208,9 @@ impl AppStateInner {
             .bind(self.crypto.encrypt(&access))
             .bind(refresh.as_deref().map(|r| self.crypto.encrypt(r)))
             .bind(exp)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         let _ = self.reload().await;
         let mut c = conn.clone();
         c.secret = Some(access);

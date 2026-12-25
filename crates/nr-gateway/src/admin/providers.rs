@@ -12,6 +12,7 @@ use uuid::Uuid;
 use nr_core::combo::{has_cycle, Strategy};
 
 use crate::auth::{Admin, ApiError, Role};
+use crate::codex;
 use crate::executor;
 use crate::state::{AppState, Settings};
 
@@ -177,6 +178,68 @@ pub async fn create_connection(State(s): State<AppState>, a: Admin, Json(r): Jso
     Ok(Json(json!({"id": id})))
 }
 
+/// Mulai login akun ChatGPT.
+pub async fn start_chatgpt(State(s): State<AppState>, a: Admin) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let (url, flow) = codex::start(&s, a.user_id);
+    Ok(Json(json!({"url": url, "flow": flow})))
+}
+
+#[derive(Deserialize)]
+pub struct FinishChatgpt {
+    pub flow: String,
+    /// Alamat callback yang ditempel pengguna.
+    pub callback: String,
+    #[serde(default)]
+    pub name: String,
+    /// Login ulang untuk koneksi yang sudah ada.
+    pub connection_id: Option<Uuid>,
+}
+
+pub async fn finish_chatgpt(State(s): State<AppState>, a: Admin, Json(r): Json<FinishChatgpt>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    if let Some(id) = r.connection_id {
+        let found: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM provider_connections WHERE id = $1 AND provider_id = $2").bind(id).bind(codex::PROVIDER).fetch_optional(&s.db).await?;
+        found.ok_or_else(ApiError::not_found)?;
+    }
+    let t = codex::finish(&s, a.user_id, &r.flow, &r.callback).await?;
+    let secret = s.crypto.encrypt(&t.access);
+    let refresh = t.refresh.as_deref().map(|x| s.crypto.encrypt(x));
+    let headers = t.account_id.map(|id| json!({codex::ACCOUNT_HEADER: id})).unwrap_or(json!({}));
+    let name = [r.name.trim(), t.email.as_deref().unwrap_or("")].into_iter().find(|n| !n.is_empty()).unwrap_or("ChatGPT").to_string();
+    let id = r.connection_id.unwrap_or_else(Uuid::new_v4);
+    if r.connection_id.is_some() {
+        sqlx::query("UPDATE provider_connections SET auth_type = 'oauth', secret_enc = $2, refresh_token_enc = $3, token_expires_at = $4, oauth_token_url = $5, oauth_client_id = $6, extra_headers = extra_headers || $7 WHERE id = $1")
+            .bind(id)
+            .bind(secret)
+            .bind(refresh)
+            .bind(t.expires_at)
+            .bind(codex::token_url(&s))
+            .bind(codex::CLIENT_ID)
+            .bind(headers)
+            .execute(&s.db)
+            .await?;
+        s.clear_cooldown(&id);
+    } else {
+        sqlx::query("INSERT INTO provider_connections (id, provider_id, name, auth_type, secret_enc, refresh_token_enc, token_expires_at, oauth_token_url, oauth_client_id, extra_headers) VALUES ($1,$2,$3,'oauth',$4,$5,$6,$7,$8,$9)")
+            .bind(id)
+            .bind(codex::PROVIDER)
+            .bind(&name)
+            .bind(secret)
+            .bind(refresh)
+            .bind(t.expires_at)
+            .bind(codex::token_url(&s))
+            .bind(codex::CLIENT_ID)
+            .bind(headers)
+            .execute(&s.db)
+            .await?;
+    }
+    reload_rt(&s).await?;
+    let action = if r.connection_id.is_some() { "connection.update" } else { "connection.create" };
+    super::audit(&s, &a, action, &id.to_string(), json!({"provider": codex::PROVIDER, "name": name, "method": "chatgpt"})).await;
+    Ok(Json(json!({"id": id, "name": name})))
+}
+
 #[derive(Deserialize)]
 pub struct UpdateConn {
     pub name: Option<String>,
@@ -239,7 +302,8 @@ pub async fn test_connection(State(s): State<AppState>, a: Admin, Path(id): Path
         Ok(resp) => {
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
-            json!({"ok": (200..300).contains(&status), "status": status, "latency_ms": ms, "model": model, "body": text.chars().take(600).collect::<String>()})
+            let failed = if (200..300).contains(&status) { executor::parse_body(text.as_bytes()).err() } else { Some(text.clone()) };
+            json!({"ok": failed.is_none(), "status": status, "latency_ms": ms, "model": model, "body": failed.unwrap_or(text).chars().take(600).collect::<String>()})
         }
         Err(e) => json!({"ok": false, "status": 0, "latency_ms": ms, "error": e.to_string()}),
     }))

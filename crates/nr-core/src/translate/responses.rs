@@ -4,8 +4,40 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use super::{gen_id, now_secs, openai_chunk, text_of};
-use crate::sse::SseEvent;
+use crate::sse::{SseEvent, SseParser};
 use crate::usage::Usage;
+
+/// Rangkai stream Responses lengkap menjadi satu objek respons. `None` bila `bytes` bukan
+/// stream Responses. Dengan `store: false` objek akhir bisa datang tanpa `output`, jadi
+/// item dikumpulkan dari peristiwa `response.output_item.done`.
+pub fn collect_stream(bytes: &[u8]) -> Option<Result<Value, String>> {
+    let mut parser = SseParser::default();
+    let mut events = parser.feed(bytes);
+    events.extend(parser.finish());
+    let mut items = Vec::new();
+    let mut seen = false;
+    for ev in events {
+        let Ok(mut v) = serde_json::from_str::<Value>(&ev.data) else { continue };
+        let ty = v.get("type").and_then(|t| t.as_str()).or(ev.event.as_deref()).unwrap_or("").to_string();
+        seen |= ty.starts_with("response.") || ty == "error";
+        match ty.as_str() {
+            "response.output_item.done" => items.push(v["item"].take()),
+            "response.completed" | "response.incomplete" => {
+                let mut r = v["response"].take();
+                if !r.get("output").and_then(|o| o.as_array()).is_some_and(|o| !o.is_empty()) {
+                    r["output"] = json!(items);
+                }
+                return Some(Ok(r));
+            }
+            "response.failed" | "error" => {
+                let msg = ["/response/error/message", "/error/message", "/message"].iter().find_map(|p| v.pointer(p).and_then(|m| m.as_str()));
+                return Some(Err(msg.unwrap_or("upstream gagal tanpa keterangan").to_string()));
+            }
+            _ => {}
+        }
+    }
+    seen.then(|| Err("stream upstream terputus sebelum selesai".into()))
+}
 
 fn content_to_chat(c: &Value) -> Value {
     match c {
