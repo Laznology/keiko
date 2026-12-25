@@ -11,7 +11,7 @@ Implementasi ulang [9router](https://github.com/decolua/9router) dengan gateway 
 | `crates/nr-gateway/migrations` | Skema PostgreSQL (dijalankan otomatis saat start) |
 | `crates/nr-gateway/tests` | Tes integrasi end-to-end (gateway + Postgres + upstream tiruan) |
 | `catalog/` | 151 provider dan 1.613 model, plus tabel harga, diekstrak statis dari registry 9router |
-| `dashboard/` | Konsol Next.js (shadcn/ui, design token CSS) |
+| `dashboard/` | Konsol Next.js di `/dashboard` (shadcn/ui, design token CSS) |
 | `docs/ARSITEKTUR.md` | Arsitektur dan pemetaan fitur lama/baru ke kode |
 | `scripts/` | Ekstraktor katalog dan skrip tes |
 
@@ -27,7 +27,22 @@ docker compose --profile observability up -d jaeger
 - Dashboard: `http://localhost:3000`
 - Jaeger (opsional): `http://localhost:16686`, lalu isi `OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318` di `.env`
 
-Login pertama memakai `INITIAL_ADMIN_EMAIL` dan `INITIAL_PASSWORD`, dan dashboard meminta password diganti. Ganti `JWT_SECRET`, `NR_MASTER_KEY` dan `API_KEY_SECRET` dengan nilai acak (`openssl rand -hex 32`) sebelum produksi. `NR_MASTER_KEY` mengenkripsi kredensial provider dan MCP; kehilangan nilai ini berarti kredensial tersimpan tidak bisa dibaca lagi.
+Login pertama memakai `INITIAL_ADMIN_EMAIL` dan `INITIAL_PASSWORD`. Password itu wajib diganti: sebelum diganti, semua endpoint admin lain menjawab 403 `password_change_required`. Ganti `JWT_SECRET`, `NR_MASTER_KEY` dan `API_KEY_SECRET` dengan nilai acak (`openssl rand -hex 32`) sebelum produksi. `NR_MASTER_KEY` mengenkripsi kredensial provider dan MCP; kehilangan nilai ini berarti kredensial tersimpan tidak bisa dibaca lagi.
+
+### Keamanan login
+
+- Akun dikunci 15 menit setelah 5 kali gagal login; satu IP dikunci setelah 50 kali. Batasnya bisa diubah di **Settings**. Admin membuka kunci di **People**.
+- Password minimal 12 karakter, tidak boleh umum, memuat email, atau mengulang 5 password terakhir.
+- Login berhasil, gagal, dan terkunci tercatat di **Audit log** beserta IP.
+- Isi `NR_PROXY_SECRET` dengan nilai yang sama di gateway dan dashboard. Tanpa itu, semua login lewat dashboard terhitung dari satu IP, yaitu IP dashboard.
+- Di belakang HTTPS, set `NR_COOKIE_SECURE=true`. Reverse proxy harus menambahkan `X-Forwarded-For`, dan port 3000 jangan dibuka langsung ke internet karena header itu bisa dipalsukan.
+- `PUBLIC_GATEWAY_URL` adalah alamat gateway yang ditampilkan di halaman **Integrations**.
+
+Bila satu-satunya owner terkunci, buka dari database:
+
+```bash
+docker compose exec postgres psql -U ninerouter -c "DELETE FROM login_throttle"
+```
 
 ## Menjalankan dari source
 
