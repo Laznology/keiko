@@ -12,6 +12,7 @@ pub mod fusion;
 pub mod login_guard;
 pub mod logs;
 pub mod mcp;
+pub mod openapi;
 pub mod pipeline;
 pub mod ratelimit;
 pub mod routes_v1;
@@ -106,6 +107,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/api/chat", post(v1::ollama_chat))
         .route("/api/tags", get(v1::ollama_tags))
         .route("/mcp", post(mcp::endpoint).get(mcp::endpoint_get))
+        .route("/openapi.json", get(openapi::openai_json))
+        .route("/openapi/openai.json", get(openapi::openai_json))
+        .route("/openapi/anthropic.json", get(openapi::anthropic_json))
         .route("/health", get(health))
         .route("/api/health", get(health))
         .route("/metrics", get(metrics_handler))

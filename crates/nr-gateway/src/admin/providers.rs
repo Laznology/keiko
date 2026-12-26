@@ -39,7 +39,7 @@ pub async fn catalog_providers(State(s): State<AppState>, _a: Admin) -> Json<Val
                 "category": p.category, "auth_type": p.auth_type, "format": p.format, "base_url": p.base_url,
                 "has_free": p.has_free, "custom": p.custom, "supported": p.is_supported(),
                 "model_count": p.models.len(), "connection_count": rt.connections.get(&p.id).map(|c| c.len()).unwrap_or(0),
-                "service_kinds": p.service_kinds,
+                "service_kinds": p.service_kinds, "enabled": rt.provider_enabled(&p.id),
             })
         })
         .collect();
@@ -80,7 +80,7 @@ pub async fn catalog_models(State(s): State<AppState>, _a: Admin, Query(q): Quer
             out.push(json!({
                 "id": format!("{prefix}/{}", m.id), "model": m.id, "name": m.name, "kind": m.kind, "provider": p.id,
                 "provider_name": p.name, "custom": m.custom, "connected": connected, "context_window": m.context_window,
-                "disabled": rt.disabled.contains(&(p.id.clone(), m.id.clone())), "pricing": price,
+                "disabled": rt.disabled.contains(&(p.id.clone(), m.id.clone())), "provider_enabled": rt.provider_enabled(&p.id), "pricing": price,
             }));
         }
     }
@@ -89,6 +89,26 @@ pub async fn catalog_models(State(s): State<AppState>, _a: Admin, Query(q): Quer
     let lim = q.limit.unwrap_or(200).min(2000);
     let page: Vec<Value> = out.into_iter().skip(off).take(lim).collect();
     Json(json!({"total": total, "models": page}))
+}
+
+#[derive(Deserialize)]
+pub struct ProviderState {
+    pub enabled: bool,
+}
+
+/// Nyalakan atau matikan provider untuk seluruh gateway. Provider yang mati hilang dari
+/// semua daftar model dan pemanggilannya ditolak, termasuk lewat combo dan fallback.
+pub async fn set_provider_state(State(s): State<AppState>, a: Admin, Path(id): Path<String>, Json(r): Json<ProviderState>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let pid = s.rt().catalog.get(&id).map(|p| p.id.clone()).ok_or_else(ApiError::not_found)?;
+    if r.enabled {
+        sqlx::query("DELETE FROM disabled_providers WHERE provider_id = $1").bind(&pid).execute(&s.db).await?;
+    } else {
+        sqlx::query("INSERT INTO disabled_providers (provider_id, disabled_by) VALUES ($1, $2) ON CONFLICT (provider_id) DO NOTHING").bind(&pid).bind(a.user_id).execute(&s.db).await?;
+    }
+    reload_rt(&s).await?;
+    super::audit(&s, &a, if r.enabled { "provider.enable" } else { "provider.disable" }, &pid, json!({})).await;
+    Ok(Json(json!({"id": pid, "enabled": r.enabled})))
 }
 
 #[derive(Serialize, sqlx::FromRow)]

@@ -49,6 +49,15 @@ pub struct ReqCtx {
     pub span: tracing::Span,
     /// Path endpoint OpenAI selain chat (embeddings, images, audio) untuk mode passthrough.
     pub passthrough_path: Option<String>,
+    /// Pengguna dashboard untuk request playground, yang datang tanpa virtual key.
+    pub actor: Option<Actor>,
+}
+
+/// Pengguna dashboard yang memanggil model lewat playground.
+#[derive(Clone, Copy, Debug)]
+pub struct Actor {
+    pub user_id: Uuid,
+    pub org_id: Uuid,
 }
 
 #[derive(Debug, Clone)]
@@ -113,9 +122,9 @@ fn base_log(state: &AppState, ctx: &ReqCtx, requested: &str, stream: bool) -> Lo
     LogRecord {
         id: Uuid::new_v4(),
         trace_id: Some(ctx.trace_id.clone()),
-        org_id: ctx.key.as_ref().map(|k| k.org_id),
+        org_id: ctx.key.as_ref().map(|k| k.org_id).or(ctx.actor.map(|a| a.org_id)),
         key_id: ctx.key.as_ref().map(|k| k.id),
-        user_id: ctx.key.as_ref().and_then(|k| k.owner_user_id),
+        user_id: ctx.key.as_ref().and_then(|k| k.owner_user_id).or(ctx.actor.map(|a| a.user_id)),
         team_id: ctx.key.as_ref().and_then(|k| k.team_id),
         project_id: ctx.key.as_ref().and_then(|k| k.project_id),
         endpoint: ctx.endpoint.clone(),
@@ -131,8 +140,10 @@ fn base_log(state: &AppState, ctx: &ReqCtx, requested: &str, stream: bool) -> Lo
     }
 }
 
-fn budget_ctx(k: &Option<Arc<VirtualKey>>) -> Option<BudgetCtx> {
-    k.as_ref().map(|k| BudgetCtx { org_id: Some(k.org_id), key_id: Some(k.id), user_id: k.owner_user_id, team_id: k.team_id, project_id: k.project_id })
+/// Cakupan budget request: dari virtual key, atau dari organisasi dan pengguna playground.
+pub fn budget_ctx(ctx: &ReqCtx) -> Option<BudgetCtx> {
+    let by_key = ctx.key.as_ref().map(|k: &Arc<VirtualKey>| BudgetCtx { org_id: Some(k.org_id), key_id: Some(k.id), user_id: k.owner_user_id, team_id: k.team_id, project_id: k.project_id });
+    by_key.or_else(|| ctx.actor.map(|a| BudgetCtx { org_id: Some(a.org_id), key_id: None, user_id: Some(a.user_id), team_id: None, project_id: None }))
 }
 
 /// Ekspansi nama model menjadi kandidat (provider, model) dan info combo.
@@ -238,6 +249,11 @@ pub async fn attempt_all(
                 last = Failure { status: 403, message: format!("key ini tidak diizinkan memakai {}/{}", cand.provider, cand.model) };
                 continue;
             }
+        }
+        if !rt.provider_enabled(&cand.provider) {
+            attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), status: 403, error: Some("provider dinonaktifkan".into()), ..Default::default() });
+            last = Failure { status: 403, message: format!("provider {} sedang dinonaktifkan", cand.provider) };
+            continue;
         }
         if rt.disabled.contains(&(cand.provider.clone(), cand.model.clone())) {
             attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), status: 404, error: Some("model dinonaktifkan".into()), ..Default::default() });
@@ -466,7 +482,7 @@ pub async fn chat(state: AppState, ctx: ReqCtx, mut body: Value, model_override:
     }
     ctx.span.record("gen_ai.request.model", tracing::field::display(&requested));
     let mut log = base_log(&state, &ctx, &requested, stream);
-    let budgets = match budget_ctx(&ctx.key) {
+    let budgets = match budget_ctx(&ctx) {
         Some(bc) => budget::applicable(&state.db, &bc).await.unwrap_or_default(),
         None => vec![],
     };

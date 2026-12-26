@@ -686,3 +686,140 @@ async fn gemini_and_ollama_clients_to_openai_upstream() {
     let sent = &e.mock_state.bodies.lock().unwrap()[0].1;
     assert_eq!(sent["messages"][0]["content"], "halo");
 }
+
+impl Env {
+    async fn put(&self, token: &str, path: &str, body: Value) -> reqwest::Response {
+        self.http.put(format!("{}/admin/api{path}", self.gw)).bearer_auth(token).json(&body).send().await.unwrap()
+    }
+    async fn model_ids(&self, key: &str) -> Vec<String> {
+        let v: Value = self.http.get(format!("{}/v1/models", self.gw)).bearer_auth(key).send().await.unwrap().json().await.unwrap();
+        v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect()
+    }
+}
+
+#[tokio::test]
+async fn disabled_provider_is_hidden_and_refused_everywhere() {
+    let e = setup().await;
+    e.node("mock", "openai").await;
+    e.node("mockmati", "openai").await;
+    e.conn("mock", "ok", 1).await;
+    e.conn("mockmati", "mati", 1).await;
+    for m in ["gpt-test", "llama"] {
+        e.admin_post("/custom-models", json!({"provider_id": "mockmati", "model_id": m})).await;
+    }
+    e.admin_post("/custom-models", json!({"provider_id": "mock", "model_id": "gpt-test"})).await;
+    e.admin_post("/combos", json!({"name": "campur", "strategy": "fallback", "models": ["mockmati/gpt-test", "mock/gpt-test"]})).await;
+    e.admin_post("/combos", json!({"name": "hanya-mati", "models": ["mockmati/llama"]})).await;
+    e.http.put(format!("{}/admin/api/aliases", e.gw)).bearer_auth(&e.admin).json(&json!({"murah": "mockmati/llama"})).send().await.unwrap();
+    let k = e.key(json!({})).await;
+    let before = e.model_ids(&k).await;
+    assert!(before.iter().any(|m| m == "mockmati/llama") && before.contains(&"hanya-mati".to_string()) && before.contains(&"murah".to_string()), "{before:?}");
+
+    let (_, member) = e.user("anggota@test.local", "member").await;
+    assert_eq!(e.put(&member, "/catalog/providers/mockmati/state", json!({"enabled": false})).await.status(), 403);
+    assert_eq!(e.put(&e.admin, "/catalog/providers/tidak-ada/state", json!({"enabled": false})).await.status(), 404);
+    assert_eq!(e.put(&e.admin, "/catalog/providers/mockmati/state", json!({"enabled": false})).await.status(), 200);
+
+    let after = e.model_ids(&k).await;
+    assert!(!after.iter().any(|m| m.starts_with("mockmati/")), "{after:?}");
+    assert!(!after.contains(&"hanya-mati".to_string()) && !after.contains(&"murah".to_string()), "combo dan alias yang hanya ke provider mati ikut hilang: {after:?}");
+    assert!(after.contains(&"campur".to_string()) && after.contains(&"mock/gpt-test".to_string()));
+    let gem: Value = e.http.get(format!("{}/v1beta/models?key={k}", e.gw)).send().await.unwrap().json().await.unwrap();
+    assert!(!gem.to_string().contains("mockmati/"), "{gem}");
+    let tags: Value = e.http.get(format!("{}/api/tags", e.gw)).bearer_auth(&k).send().await.unwrap().json().await.unwrap();
+    assert!(!tags.to_string().contains("mockmati/"), "{tags}");
+    assert_eq!(e.http.get(format!("{}/v1/models/mockmati/llama", e.gw)).bearer_auth(&k).send().await.unwrap().status(), 404);
+
+    assert_eq!(e.chat(&k, "mockmati/gpt-test", false).await.status(), 403);
+    assert_eq!(e.chat(&k, "murah", false).await.status(), 403);
+    assert_eq!(e.chat(&k, "hanya-mati", false).await.status(), 403);
+    let r = e.chat(&k, "campur", false).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-9r-provider"], "mock");
+    let r = e.http.post(format!("{}/v1/chat/completions", e.gw)).bearer_auth(&k).json(&json!({"model": "mock/gpt-test", "models": ["mockmati/gpt-test"], "messages": [{"role": "user", "content": "x"}]})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = e.http.post(format!("{}/v1/embeddings", e.gw)).bearer_auth(&k).json(&json!({"model": "mockmati/llama", "input": "x"})).send().await.unwrap();
+    assert_eq!(r.status(), 403, "passthrough juga ditolak");
+    let r = e.http.post(format!("{}/v1/messages", e.gw)).bearer_auth(&k).json(&json!({"model": "mockmati/gpt-test", "max_tokens": 5, "messages": [{"role": "user", "content": "x"}]})).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let seen: Vec<String> = e.mock_state.bodies.lock().unwrap().iter().map(|x| x.0.clone()).collect();
+    assert!(!seen.contains(&"mati".to_string()), "provider mati tidak pernah dihubungi: {seen:?}");
+
+    let cat = e.admin_get("/catalog/providers").await;
+    let row = cat["providers"].as_array().unwrap().iter().find(|p| p["id"] == "mockmati").unwrap().clone();
+    assert_eq!(row["enabled"], false);
+    let audit = e.admin_get("/audit").await;
+    assert!(audit.as_array().unwrap().iter().any(|a| a["action"] == "provider.disable" && a["target"] == "mockmati"));
+
+    assert_eq!(e.put(&e.admin, "/catalog/providers/mockmati/state", json!({"enabled": true})).await.status(), 200);
+    assert!(e.model_ids(&k).await.contains(&"murah".to_string()));
+    assert_eq!(e.chat(&k, "mockmati/gpt-test", false).await.status(), 200);
+}
+
+#[tokio::test]
+async fn playground_uses_the_session_budgets_and_logs() {
+    let e = setup().await;
+    e.node("mock", "openai").await;
+    e.conn("mock", "ok", 1).await;
+    let (uid, member) = e.user("anggota@test.local", "member").await;
+    let (_, viewer) = e.user("pembaca@test.local", "viewer").await;
+    let body = json!({"model": "mock/gpt-test", "messages": [{"role": "system", "content": "singkat"}, {"role": "user", "content": "halo"}]});
+    let url = format!("{}/admin/api/playground/chat/completions", e.gw);
+    assert_eq!(e.http.post(&url).json(&body).send().await.unwrap().status(), 401);
+    assert_eq!(e.http.post(&url).bearer_auth(&viewer).json(&body).send().await.unwrap().status(), 403);
+    let r = e.http.post(&url).bearer_auth(&member).json(&body).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "Halo dunia");
+    let mut sbody = body.clone();
+    sbody["stream"] = json!(true);
+    let t = e.http.post(&url).bearer_auth(&member).json(&sbody).send().await.unwrap().text().await.unwrap();
+    assert!(t.contains("dunia") && t.contains("[DONE]"), "{t}");
+    let r = e.http.post(format!("{}/admin/api/playground/messages", e.gw)).bearer_auth(&member).json(&json!({"model": "mock/gpt-test", "max_tokens": 20, "messages": [{"role": "user", "content": "halo"}]})).send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["content"][0]["text"], "Halo dunia");
+    let r = e.http.post(format!("{}/admin/api/playground/embeddings", e.gw)).bearer_auth(&member).json(&json!({"model": "mock/emb", "input": "halo"})).send().await.unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["data"][0]["embedding"], json!([0.1, 0.2]));
+
+    let logs = e.logs().await;
+    assert_eq!(logs.len(), 4);
+    let detail = e.admin_get(&format!("/logs/{}", logs[0]["id"].as_str().unwrap())).await;
+    assert_eq!(detail["user_agent"], "keiko-playground");
+    assert_eq!(detail["user_id"], uid.as_str());
+
+    e.admin_post("/budgets", json!({"scope_type": "user", "scope_id": uid, "limit_usd": 0.000001, "period": "monthly"})).await;
+    e.admin_post("/pricing", json!({"provider_id": "mock", "model_id": "gpt-test", "input": 100.0, "output": 100.0})).await;
+    let _ = e.http.post(&url).bearer_auth(&member).json(&body).send().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.http.post(&url).bearer_auth(&member).json(&body).send().await.unwrap().status(), 402, "budget pengguna berlaku di playground");
+}
+
+#[tokio::test]
+async fn token_calculator_and_openapi_documents() {
+    let e = setup().await;
+    let count = |body: Value| {
+        let e = &e;
+        async move { e.http.post(format!("{}/admin/api/tokens/count", e.gw)).bearer_auth(&e.admin).json(&body).send().await.unwrap() }
+    };
+    let v: Value = count(json!({"model": "openai/gpt-4o", "text": "Hello, world!", "output_tokens": 1000})).await.json().await.unwrap();
+    assert_eq!((v["tokens"].as_i64(), v["exact"].as_bool(), v["encoding"].as_str()), (Some(4), Some(true), Some("o200k_base")));
+    assert!(v["cost"]["total_usd"].as_f64().unwrap() > 0.0, "{v}");
+    let v: Value = count(json!({"model": "anthropic/claude-sonnet-4-6", "messages": [{"role": "user", "content": "halo"}]})).await.json().await.unwrap();
+    assert_eq!(v["exact"], false);
+    assert!(v["tokens"].as_i64().unwrap() > 0);
+    e.node("mock", "openai").await;
+    e.admin_post("/combos", json!({"name": "utama", "models": ["mock/x"]})).await;
+    assert_eq!(count(json!({"model": "utama", "text": "x"})).await.status(), 400);
+    assert_eq!(count(json!({"model": "openai/gpt-4o"})).await.status(), 400);
+
+    let doc: Value = e.http.get(format!("{}/openapi.json", e.gw)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(doc["servers"][0]["url"], format!("{}/v1", e.gw));
+    assert!(doc["paths"].get("/chat/completions").is_some());
+    let doc: Value = e.http.get(format!("{}/openapi/anthropic.json", e.gw)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(doc["servers"][0]["url"], e.gw);
+    let doc = e.admin_get("/docs/openapi?flavor=anthropic&base=https%3A%2F%2Fkeiko.contoh.id").await;
+    assert_eq!(doc["servers"][0]["url"], "https://keiko.contoh.id");
+    let r = e.http.get(format!("{}/admin/api/docs/openapi?flavor=openai&base=javascript:alert(1)", e.gw)).bearer_auth(&e.admin).send().await.unwrap();
+    assert_eq!(r.status(), 400);
+}
