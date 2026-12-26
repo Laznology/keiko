@@ -125,6 +125,11 @@ async fn mock_codex(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) -
     Response::builder().header("content-type", "text/event-stream").body(Body::from(s)).unwrap()
 }
 
+async fn mock_systemone(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) -> Response {
+    m.bodies.lock().unwrap().push((bearer(&h), b.clone()));
+    Json(json!({"answers": {"butuh_kode": true}, "model": b["model"], "usage": {"input_tokens": 12, "output_tokens": 3}})).into_response()
+}
+
 async fn spawn_mock() -> (String, Mock) {
     let m = Mock::default();
     let app = Router::new()
@@ -134,6 +139,7 @@ async fn spawn_mock() -> (String, Mock) {
         .route("/mcp", post(mock_mcp))
         .route("/oauth/token", post(mock_openai_token))
         .route("/codex/responses", post(mock_codex))
+        .route("/v1/systemone", post(mock_systemone))
         .with_state(m.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -822,4 +828,33 @@ async fn token_calculator_and_openapi_documents() {
     assert_eq!(doc["servers"][0]["url"], "https://keiko.contoh.id");
     let r = e.http.get(format!("{}/admin/api/docs/openapi?flavor=openai&base=javascript:alert(1)", e.gw)).bearer_auth(&e.admin).send().await.unwrap();
     assert_eq!(r.status(), 400);
+}
+
+#[tokio::test]
+async fn systemone_decision_models() {
+    let e = setup().await;
+    e.admin_post("/connections", json!({"provider_id": "openrouter", "name": "or", "api_key": "kunci-or", "priority": 1, "base_url_override": e.mock})).await;
+    let k = e.key(json!({})).await;
+    let url = format!("{}/v1/systemone", e.gw);
+    let ask = json!({"model": "openrouter/typesafe/jev-1.13", "state": "Pengguna minta refactor modul auth", "questions": {"butuh_kode": "boolean"}});
+    let r = e.http.post(&url).bearer_auth(&k).json(&json!({"model": "openrouter/typesafe/jev-1.13", "questions": {}})).send().await.unwrap();
+    assert_eq!(r.status(), 400, "state wajib");
+    let r = e.http.post(&url).bearer_auth(&k).json(&ask).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["answers"]["butuh_kode"], true);
+    let sent = e.mock_state.bodies.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(sent.0, "kunci-or");
+    assert_eq!(sent.1["model"], "typesafe/jev-1.13");
+    assert_eq!(sent.1["state"], "Pengguna minta refactor modul auth");
+    e.node("mock", "openai").await;
+    e.conn("mock", "ok", 1).await;
+    let r = e.http.post(&url).bearer_auth(&k).json(&json!({"model": "mock/x", "state": "s", "questions": {"q": "string"}})).send().await.unwrap();
+    assert_eq!(r.status(), 501, "provider tanpa jalur System One");
+    let (_, member) = e.user("anggota@test.local", "member").await;
+    let r = e.http.post(format!("{}/admin/api/playground/systemone", e.gw)).bearer_auth(&member).json(&ask).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let logs = e.logs().await;
+    let one = logs.iter().find(|l| l["endpoint"] == "/v1/systemone" && l["status_code"] == 200).unwrap();
+    assert_eq!(one["input_tokens"], 12);
 }

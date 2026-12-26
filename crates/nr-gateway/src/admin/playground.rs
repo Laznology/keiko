@@ -63,3 +63,7 @@ pub async fn speech(State(s): State<AppState>, a: Admin, ConnectInfo(peer): Conn
 pub async fn moderations(State(s): State<AppState>, a: Admin, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {
     pass(s, a, peer, headers, raw, "moderations").await
 }
+
+pub async fn systemone(State(s): State<AppState>, a: Admin, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {
+    pass(s, a, peer, headers, raw, crate::systemone::PATH).await
+}

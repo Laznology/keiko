@@ -133,6 +133,12 @@ fn openai(base: &str) -> Value {
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["model", "input"], "properties": {"model": model_field(), "input": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}}}}}},
         "responses": {"200": ok_json("Hasil moderasi.", "Object", false)}
     }}));
+    p.insert("/v1/systemone".into(), json!({"post": {
+        "operationId": "systemOne", "tags": ["System One"], "summary": "Model keputusan System One",
+        "description": "Untuk model keputusan seperti Clef, Jev, Drex dan v1m. Body diteruskan apa adanya; isi `questions` untuk model keputusan atau `fields` untuk model ekstraksi.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["model", "state"], "properties": {"model": model_field(), "state": {"description": "Konteks yang dinilai, teks atau objek."}, "questions": {"type": "object", "additionalProperties": true, "description": "Nama pertanyaan → tipe jawaban yang diharapkan."}, "fields": {"type": "object", "additionalProperties": true}}}}}},
+        "responses": {"200": ok_json("Jawaban model, misalnya `answers`.", "Object", false)}
+    }}));
     for (path, item) in p.iter_mut() {
         if path.starts_with("/v1/models") {
             continue;
@@ -170,7 +176,7 @@ fn openai(base: &str) -> Value {
         "info": {"title": "Keiko API kompatibel OpenAI", "version": env!("CARGO_PKG_VERSION"), "description": "Pakai SDK OpenAI apa pun dengan base URL di bawah dan virtual key keiko sebagai API key."},
         "servers": [{"url": format!("{base}/v1"), "description": "Base URL untuk SDK OpenAI"}],
         "security": [{"bearer": []}],
-        "tags": [{"name": "Chat"}, {"name": "Models"}, {"name": "Embeddings"}, {"name": "Images"}, {"name": "Audio"}, {"name": "Moderations"}],
+        "tags": [{"name": "Chat"}, {"name": "Models"}, {"name": "Embeddings"}, {"name": "Images"}, {"name": "Audio"}, {"name": "Moderations"}, {"name": "System One"}],
         "paths": strip_v1(paths),
         "components": {"securitySchemes": {"bearer": {"type": "http", "scheme": "bearer", "description": "Virtual key keiko, `sk-9r-…`."}}, "schemas": schemas}
     })

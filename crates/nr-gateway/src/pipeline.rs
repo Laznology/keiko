@@ -270,15 +270,25 @@ pub async fn attempt_all(
             continue;
         };
         let up_fmt = pdef.wire_format();
-        if ctx.passthrough_path.is_some() && !matches!(up_fmt, Format::Openai | Format::Ollama) {
+        let systemone = ctx.passthrough_path.as_deref() == Some(crate::systemone::PATH);
+        if systemone && !crate::systemone::supports(&pdef.id) {
+            attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), status: 501, error: Some("provider tidak punya jalur System One".into()), ..Default::default() });
+            last = Failure { status: 501, message: format!("provider {} tidak mendukung System One", pdef.id) };
+            continue;
+        }
+        if ctx.passthrough_path.is_some() && !systemone && !matches!(up_fmt, Format::Openai | Format::Ollama) {
             attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), status: 501, error: Some("endpoint ini hanya untuk provider OpenAI-compatible".into()), ..Default::default() });
             last = Failure { status: 501, message: format!("provider {} tidak mendukung endpoint {}", pdef.id, ctx.endpoint) };
             continue;
         }
-        let body_up = translated
+        let body_up = if systemone {
+            Ok(client_body.clone())
+        } else {
+            translated
             .entry(up_fmt.as_str().to_string())
             .or_insert_with(|| translate::translate_request(client_fmt, &up_fmt, client_body.clone()).map_err(|e| e.to_string()))
-            .clone();
+            .clone()
+        };
         let body_up = match body_up {
             Ok(b) => b,
             Err(e) => {
@@ -299,9 +309,14 @@ pub async fn attempt_all(
                 Some(c) => Some(state.ensure_fresh(&c).await),
                 None => None,
             };
-            let target = match executor::build(&pdef, conn.as_ref(), &cand.model, body_up.clone(), stream) {
+            let built = if systemone {
+                crate::systemone::url(&pdef.id, conn.as_ref(), &cand.model).map(|url| executor::Target { url, headers: executor::headers_for(&pdef, conn.as_ref(), &Format::Openai, false), body: crate::systemone::body(&body_up, &cand.model) })
+            } else {
+                executor::build(&pdef, conn.as_ref(), &cand.model, body_up.clone(), stream)
+            };
+            let target = match built {
                 Ok(mut t) => {
-                    if let Some(p) = &ctx.passthrough_path {
+                    if let Some(p) = ctx.passthrough_path.as_ref().filter(|_| !systemone) {
                         let base = conn.as_ref().and_then(|c| c.base_url_override.clone()).or_else(|| pdef.base_url.clone()).unwrap_or_default();
                         t.url = executor::sibling_url(&base, p);
                         if let Some(o) = t.body.as_object_mut() {

@@ -81,6 +81,7 @@ pub fn router() -> Router<AppState> {
         .route("/playground/images/generations", post(playground::images))
         .route("/playground/audio/speech", post(playground::speech))
         .route("/playground/moderations", post(playground::moderations))
+        .route("/playground/systemone", post(playground::systemone))
 }
 
 /// Catat aksi admin ke audit log.

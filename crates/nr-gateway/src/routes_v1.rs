@@ -251,6 +251,11 @@ pub async fn passthrough_with(state: AppState, mut ctx: ReqCtx, path: &str) -> R
     if requested.is_empty() {
         return error_response(&ctx, 400, "field 'model' wajib diisi");
     }
+    if path == crate::systemone::PATH {
+        if let Err(e) = crate::systemone::validate(&body) {
+            return error_response(&ctx, 400, e);
+        }
+    }
     let span = ctx.span.clone();
     async move {
         let mut log = LogStart::new(&state, &ctx, &requested);
@@ -283,9 +288,16 @@ pub async fn passthrough_with(state: AppState, mut ctx: ReqCtx, path: &str) -> R
                 let bytes = s.resp.bytes().await.unwrap_or_default();
                 let ms = s.sent_at.elapsed().as_millis() as i64;
                 let is_json = ct.to_str().map(|c| c.contains("json")).unwrap_or(false);
+                let bytes = if is_json && path == crate::systemone::PATH {
+                    serde_json::from_slice::<Value>(&bytes).ok().map(|v| Bytes::from(crate::systemone::unwrap(v).to_string())).unwrap_or(bytes)
+                } else {
+                    bytes
+                };
                 let (usage, text) = if is_json {
                     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                    (Usage::from_openai(v.get("usage").unwrap_or(&Value::Null)), Some(String::from_utf8_lossy(&bytes).to_string()))
+                    let u = v.get("usage").unwrap_or(&Value::Null);
+                    let usage = if u.get("input_tokens").is_some() { Usage::from_claude(u) } else { Usage::from_openai(u) };
+                    (usage, Some(String::from_utf8_lossy(&bytes).to_string()))
                 } else {
                     (Usage { input_tokens: estimate_tokens(&body), ..Default::default() }, Some(format!("[{} bytes {}]", bytes.len(), ct.to_str().unwrap_or(""))))
                 };
@@ -336,6 +348,11 @@ pub async fn images(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<So
 
 pub async fn speech(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {
     passthrough(s, headers, peer, "/v1/audio/speech", "audio/speech", raw).await
+}
+
+/// `POST /v1/systemone`: model keputusan System One, body diteruskan apa adanya.
+pub async fn systemone(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {
+    passthrough(s, headers, peer, "/v1/systemone", crate::systemone::PATH, raw).await
 }
 
 pub async fn moderations(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {
