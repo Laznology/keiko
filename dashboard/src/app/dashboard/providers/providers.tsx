@@ -1,20 +1,20 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { ExternalLink, Plus, Search } from "lucide-react";
+import { ExternalLink, Plus } from "lucide-react";
 import { useState } from "react";
 import { type Column, Empty, PageHeader, QueryTable, RowMenu, State, Tag } from "@/components/data";
 import { AreaField, FormDialog, FormError, SelectField, TextField } from "@/components/form";
 import { useSession } from "@/components/session";
 import { Button } from "@/components/ui/button";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useConfirm } from "@/components/use-confirm";
 import { type ApiError, gw, useGet, useSend } from "@/lib/api";
 import { ms } from "@/lib/format";
 import type { Connection, ConnectionTest, Provider, ProviderNode } from "@/lib/types";
+import { CatalogGrid } from "./catalog-grid";
 
 type Open = { kind: "new"; provider?: string } | { kind: "chatgpt"; connection?: Connection } | { kind: "edit"; connection: Connection } | { kind: "node" };
 
@@ -42,7 +42,6 @@ export function Providers() {
   const catalog = useGet<{ providers: Provider[]; total_models: number }>("/catalog/providers");
   const nodes = useGet<ProviderNode[]>("/provider-nodes");
   const [open, setOpen] = useState<Open>();
-  const [search, setSearch] = useState("");
   const [tests, setTests] = useState<Record<string, ConnectionTest | "running">>({});
   const [confirmation, ask] = useConfirm();
   const send = useSend();
@@ -135,39 +134,6 @@ export function Providers() {
       : []),
   ];
 
-  const needle = search.toLowerCase();
-  const found = providers.filter((p) => !needle || p.name.toLowerCase().includes(needle) || p.id.includes(needle)).sort((a, b) => Number(b.supported) - Number(a.supported) || b.connection_count - a.connection_count || a.name.localeCompare(b.name));
-  const catalogColumns: Column<Provider>[] = [
-    {
-      head: "Provider",
-      className: "min-w-44",
-      cell: (p) => (
-        <>
-          <span className="font-medium">{p.name}</span>
-          <span className="block font-mono text-xs text-muted-foreground">{p.alias ?? p.id}</span>
-        </>
-      ),
-    },
-    { head: "Models", end: true, cell: (p) => p.model_count },
-    { head: "Format", cell: (p) => <Tag>{p.format}</Tag> },
-    { head: "Free tier", cell: (p) => (p.has_free ? "Yes" : <span className="text-muted-foreground">No</span>) },
-    { head: "Accounts", end: true, cell: (p) => p.connection_count },
-    {
-      head: <span className="sr-only">Actions</span>,
-      end: true,
-      cell: (p) =>
-        !p.supported ? (
-          <span className="text-muted-foreground">Not supported yet</span>
-        ) : (
-          admin && (
-            <Button variant="outline" size="sm" aria-label={`Connect ${p.name}`} onClick={() => setOpen(p.id === CHATGPT ? { kind: "chatgpt" } : { kind: "new", provider: p.id })}>
-              Connect
-            </Button>
-          )
-        ),
-    },
-  ];
-
   const nodeColumns: Column<ProviderNode>[] = [
     {
       head: "Provider",
@@ -207,7 +173,7 @@ export function Providers() {
 
   return (
     <>
-      <PageHeader title="Providers" intro="Accounts the gateway sends requests to. Lower priority numbers are tried first.">
+      <PageHeader title="Providers" intro="Turn providers on or off for the whole gateway and connect the accounts it sends requests to. Lower priority numbers are tried first.">
         {admin && (
           <>
             <Button variant="outline" onClick={() => setOpen({ kind: "chatgpt" })}>
@@ -220,12 +186,15 @@ export function Providers() {
           </>
         )}
       </PageHeader>
-      <Tabs defaultValue="accounts" className="gap-4">
+      <Tabs defaultValue="catalog" className="gap-4">
         <TabsList>
+          <TabsTrigger value="catalog">All providers</TabsTrigger>
           <TabsTrigger value="accounts">Accounts</TabsTrigger>
-          <TabsTrigger value="catalog">Catalog</TabsTrigger>
           <TabsTrigger value="custom">Custom</TabsTrigger>
         </TabsList>
+        <TabsContent value="catalog">
+          <CatalogGrid query={catalog} providers={providers} onConnect={(p) => setOpen(p.id === CHATGPT ? { kind: "chatgpt" } : { kind: "new", provider: p.id })} />
+        </TabsContent>
         <TabsContent value="accounts">
           <QueryTable
             label="Provider accounts"
@@ -235,13 +204,6 @@ export function Providers() {
             rowKey={(c) => c.id}
             empty={<Empty title="No provider accounts">{admin ? "Connect one to start routing requests." : "An administrator has to connect one before requests can be routed."}</Empty>}
           />
-        </TabsContent>
-        <TabsContent value="catalog" className="grid gap-4">
-          <div className="relative w-full sm:w-72">
-            <Search aria-hidden className="absolute start-2.5 top-2.5 size-4 text-muted-foreground" />
-            <Input aria-label="Search providers" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} className="ps-8.5" />
-          </div>
-          <QueryTable label="Provider catalog" query={catalog} rows={found} columns={catalogColumns} rowKey={(p) => p.id} empty={<Empty title="No provider matches that name" />} />
         </TabsContent>
         <TabsContent value="custom" className="grid gap-4">
           {admin && (

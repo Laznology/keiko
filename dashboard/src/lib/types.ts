@@ -153,6 +153,9 @@ export type Provider = {
   supported: boolean;
   model_count: number;
   connection_count: number;
+  /** Off means the gateway lists none of its models and refuses calls to them. */
+  enabled: boolean;
+  service_kinds: string[];
 };
 
 export type Connection = {
@@ -187,6 +190,7 @@ export type Model = {
   connected: boolean;
   context_window: number | null;
   disabled: boolean;
+  provider_enabled: boolean;
   pricing: Price | null;
 };
 
@@ -292,4 +296,17 @@ export type AuditEvent = {
   target: string;
   details: Record<string, unknown>;
   ip: string | null;
+};
+
+export type TokenCount = {
+  provider: string;
+  model: string;
+  tokens: number;
+  /** False when the count uses a stand-in tokenizer. */
+  exact: boolean;
+  encoding: string;
+  output_tokens: number;
+  context_window: number | null;
+  pricing: Price | null;
+  cost: { input_usd: number; output_usd: number; total_usd: number } | null;
 };

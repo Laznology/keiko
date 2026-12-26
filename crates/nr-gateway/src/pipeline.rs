@@ -591,7 +591,8 @@ async fn nonstream_response(state: AppState, ctx: ReqCtx, log: LogRecord, budget
     r
 }
 
-fn decorate(r: &mut Response, ctx: &ReqCtx, c: &Candidate) {
+/// Header trace, provider dan model yang menjawab.
+pub fn decorate(r: &mut Response, ctx: &ReqCtx, c: &Candidate) {
     let h = r.headers_mut();
     for (k, v) in [("x-9r-trace-id", ctx.trace_id.clone()), ("x-9r-provider", c.provider.clone()), ("x-9r-model", c.model.clone())] {
         if let Ok(val) = HeaderValue::from_str(&v) {

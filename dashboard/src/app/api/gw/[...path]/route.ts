@@ -21,8 +21,10 @@ async function forward(req: NextRequest) {
       headers: read ? undefined : { "content-type": "application/json" },
     });
     const headers = new Headers({ "content-type": res.headers.get("content-type") ?? "application/json", "cache-control": "no-store" });
-    const retry = res.headers.get("retry-after");
-    if (retry) headers.set("retry-after", retry);
+    for (const name of ["retry-after", "x-9r-trace-id", "x-9r-provider", "x-9r-model"]) {
+      const value = res.headers.get(name);
+      if (value) headers.set(name, value);
+    }
     return new Response(res.body, { status: res.status, headers });
   } catch {
     return gatewayDown();

@@ -304,6 +304,7 @@ pub async fn passthrough_with(state: AppState, mut ctx: ReqCtx, path: &str) -> R
                 finalize(&state, &ctx, log.0, &budgets, Some(&s.cand), usage, 0, 200, text, None, None, Some(ms)).await;
                 let mut r = Response::new(axum::body::Body::from(bytes));
                 r.headers_mut().insert(header::CONTENT_TYPE, ct);
+                pipeline::decorate(&mut r, &ctx, &s.cand);
                 r
             }
         }
