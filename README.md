@@ -46,7 +46,7 @@ docker compose exec postgres psql -U ninerouter -c "DELETE FROM login_throttle"
 
 ## Menjalankan dari source
 
-Kebutuhan: Rust 1.80+, Node 22+ dengan pnpm (`corepack enable`), PostgreSQL 14+.
+Kebutuhan: Rust 1.80+, Node 22+ dengan pnpm 10 (`corepack enable`, atau `npm install -g pnpm` di Node 25+ yang tidak lagi membawa corepack), PostgreSQL 14+.
 
 ```bash
 export DATABASE_URL=postgres://postgres:postgres@localhost:5432/ninerouter
