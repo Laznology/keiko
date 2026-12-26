@@ -1,5 +1,5 @@
 import { cn } from "cn";
-import { PROVIDER_ICONS } from "@/lib/provider-icons";
+import { DARK_ON_CLEAR, PROVIDER_ICONS } from "@/lib/provider-icons";
 
 /** Two letters from the provider name, for providers without a logo. */
 function monogram(name: string) {
@@ -14,7 +14,7 @@ export function ProviderIcon({ id, name, className }: { id: string; name: string
   return (
     <span aria-hidden className={cn("grid size-9 shrink-0 place-items-center overflow-hidden rounded-md border bg-background", className)}>
       {file ? (
-        <img src={`/providers/${file}`} alt="" loading="lazy" decoding="async" className="size-[70%] object-contain" />
+        <img src={`/providers/${file}`} alt="" loading="lazy" decoding="async" className={cn("size-[70%] object-contain", DARK_ON_CLEAR.has(id) && "dark:invert")} />
       ) : (
         <span className="font-mono text-[0.6875rem] font-medium text-muted-foreground">{monogram(name)}</span>
       )}

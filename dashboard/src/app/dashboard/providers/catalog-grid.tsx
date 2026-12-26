@@ -151,7 +151,7 @@ function ProviderCard({ provider: p, admin, onToggle, onConnect }: { provider: P
   const isConnected = connected(p);
   const offers = p.service_kinds.map((k) => SERVICE_KINDS[k]).filter(Boolean);
   return (
-    <article className={cn("grid h-full grid-rows-[auto_1fr_auto] gap-3 rounded-lg border bg-card p-4 transition-colors", p.enabled ? "hover:border-input" : "bg-card/50")}>
+    <article className={cn("grid h-full grid-cols-[minmax(0,1fr)] grid-rows-[auto_1fr_auto] gap-3 rounded-lg border bg-card p-4 transition-colors", p.enabled ? "hover:border-input" : "bg-card/50")}>
       <header className="flex items-start gap-3">
         <ProviderIcon id={p.id} name={p.name} className={cn(!p.enabled && "opacity-50 grayscale")} />
         <div className="min-w-0 flex-1">
@@ -166,7 +166,7 @@ function ProviderCard({ provider: p, admin, onToggle, onConnect }: { provider: P
         ))}
         {offers.length > 4 && <Tag>+{offers.length - 4}</Tag>}
         {p.has_free && <Tag>Free tier</Tag>}
-        <Tag>{p.model_count} models</Tag>
+        <Tag>{p.model_count === 1 ? "1 model" : `${p.model_count} models`}</Tag>
       </div>
       <footer className="flex min-h-8 items-center justify-between gap-3 border-t pt-3 text-xs">
         {!p.enabled ? (
