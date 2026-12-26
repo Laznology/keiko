@@ -4,7 +4,7 @@ import { cn } from "cn";
 import { ArrowUp, Download, Eraser, LoaderCircle, Square } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { Code, PageHeader, Panel, State } from "@/components/data";
+import { Code, CopyButton, PageHeader, Panel, State } from "@/components/data";
 import { FormError, SelectInput } from "@/components/form";
 import { Segmented } from "@/components/segmented";
 import { useSession } from "@/components/session";
@@ -395,9 +395,21 @@ function Raw({ request, response }: { request: unknown; response: string }) {
   return (
     <details className="group">
       <summary className="w-fit cursor-pointer rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50">Raw request and response</summary>
-      <div className="mt-3 grid gap-3 xl:grid-cols-2">
-        <Code text={JSON.stringify(request, null, 2)} className="bg-card" />
-        <Code text={pretty(response)} className="bg-card" />
+      <div className="mt-3 grid grid-cols-[minmax(0,1fr)] items-start gap-3 xl:grid-cols-2">
+        {(
+          [
+            ["Request", JSON.stringify(request, null, 2)],
+            ["Response", pretty(response)],
+          ] as const
+        ).map(([label, text]) => (
+          <div key={label} className="grid min-w-0 gap-2">
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-xs text-muted-foreground">{label}</h3>
+              <CopyButton text={text} label={`Copy ${label.toLowerCase()}`} />
+            </div>
+            <Code text={text} className="bg-card" />
+          </div>
+        ))}
       </div>
     </details>
   );

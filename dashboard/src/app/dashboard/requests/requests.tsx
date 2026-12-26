@@ -132,7 +132,7 @@ function Detail({ id, onClose }: { id: string; onClose: () => void }) {
   const d = log.data;
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
-      <SheetContent className="w-full gap-0 overflow-y-auto sm:max-w-2xl" aria-describedby={undefined}>
+      <SheetContent className="w-full gap-0 overflow-x-hidden overflow-y-auto sm:max-w-2xl" aria-describedby={undefined}>
         <SheetHeader className="px-5 pt-5 pe-12">
           <SheetTitle className="text-lg break-all">{d ? (d.requested_model ?? d.endpoint) : "Request"}</SheetTitle>
           {d && (
@@ -170,7 +170,7 @@ function DetailBody({ d }: { d: LogDetail }) {
   ];
   const sent = d.request_body ? JSON.stringify(d.request_body, null, 2) : d.request_body_raw;
   return (
-    <div className="grid gap-7 px-5 pt-3 pb-8">
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-7 px-5 pt-3 pb-8">
       {d.error && <p className="rounded-md border border-destructive/40 px-3 py-2.5 break-words text-destructive">{d.error}</p>}
       <Waterfall d={d} />
       <section>
@@ -198,9 +198,9 @@ function DetailBody({ d }: { d: LogDetail }) {
           )}
         </dl>
       </section>
-      <Body title="Request body" text={sent} />
-      <Body title={d.response_truncated ? "Response body (truncated)" : "Response body"} text={pretty(d.response_body)} />
-      <Body title="Request headers" text={JSON.stringify(d.request_headers, null, 2)} />
+      <Body title={d.response_truncated ? "Response body (truncated)" : "Response body"} copy="Copy response" text={pretty(d.response_body)} />
+      <Body title="Request body" copy="Copy request" text={sent} />
+      <Body title="Request headers" copy="Copy headers" text={JSON.stringify(d.request_headers, null, 2)} />
     </div>
   );
 }
@@ -214,12 +214,13 @@ function pretty(text: string | null) {
   }
 }
 
-function Body({ title, text }: { title: string; text: string | null }) {
+/** A recorded body or header set. The copy button copies all of it, not only what is in view. */
+function Body({ title, copy, text }: { title: string; copy: string; text: string | null }) {
   return (
-    <section>
+    <section className="min-w-0">
       <div className="mb-2.5 flex min-h-8 items-center justify-between gap-3">
         <h3 className="font-medium">{title}</h3>
-        {text && <CopyButton text={text} />}
+        {text && <CopyButton text={text} label={copy} />}
       </div>
       {text ? <Code text={text} /> : <p className="text-muted-foreground">Not recorded. Body logging can be turned on in settings.</p>}
     </section>
