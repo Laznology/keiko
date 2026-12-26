@@ -47,11 +47,11 @@ fn new_span(endpoint: &str, op: &str) -> tracing::Span {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn make_ctx(state: &AppState, headers: &HeaderMap, peer: &SocketAddr, query: Option<&str>, endpoint: &str, fmt: Format, raw: Bytes, op: &str) -> Result<ReqCtx, Response> {
+/// Konteks request tanpa autentikasi; pemanggil mengisi `key` atau `actor`.
+pub fn base_ctx(headers: &HeaderMap, peer: &SocketAddr, endpoint: &str, fmt: Format, raw: Bytes, op: &str) -> ReqCtx {
     let span = new_span(endpoint, op);
     let trace_id = crate::telemetry::link_parent(&span, headers);
-    let mut ctx = ReqCtx {
+    ReqCtx {
         key: None,
         trace_id,
         endpoint: endpoint.to_string(),
@@ -64,7 +64,13 @@ async fn make_ctx(state: &AppState, headers: &HeaderMap, peer: &SocketAddr, quer
         start: Instant::now(),
         span,
         passthrough_path: None,
-    };
+        actor: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn make_ctx(state: &AppState, headers: &HeaderMap, peer: &SocketAddr, query: Option<&str>, endpoint: &str, fmt: Format, raw: Bytes, op: &str) -> Result<ReqCtx, Response> {
+    let mut ctx = base_ctx(headers, peer, endpoint, fmt, raw, op);
     match authenticate_key(state, extract_api_key(headers, query)).await {
         Ok(k) => {
             if let Some(k) = &k {
@@ -86,15 +92,20 @@ fn parse_json(ctx: &ReqCtx) -> Result<Value, Response> {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_chat(state: AppState, headers: HeaderMap, peer: SocketAddr, query: Option<String>, endpoint: &str, fmt: Format, raw: Bytes, model_override: Option<String>, force_stream: Option<bool>) -> Response {
-    let ctx = match make_ctx(&state, &headers, &peer, query.as_deref(), endpoint, fmt.clone(), raw, "chat").await {
+    let ctx = match make_ctx(&state, &headers, &peer, query.as_deref(), endpoint, fmt, raw, "chat").await {
         Ok(c) => c,
         Err(r) => return r,
     };
+    chat_with(state, ctx, model_override, force_stream).await
+}
+
+/// Jalankan chat untuk konteks yang sudah diautentikasi.
+pub async fn chat_with(state: AppState, ctx: ReqCtx, model_override: Option<String>, force_stream: Option<bool>) -> Response {
     let body = match parse_json(&ctx) {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let stream = force_stream.unwrap_or_else(|| body.get("stream").and_then(|s| s.as_bool()).unwrap_or(fmt == Format::Ollama));
+    let stream = force_stream.unwrap_or_else(|| body.get("stream").and_then(|s| s.as_bool()).unwrap_or(ctx.client_format == Format::Ollama));
     let span = ctx.span.clone();
     pipeline::chat(state, ctx, body, model_override, stream).instrument(span).await
 }
@@ -141,20 +152,35 @@ pub async fn count_tokens(State(s): State<AppState>, headers: HeaderMap, Json(bo
     Json(json!({"input_tokens": estimate_tokens(&b)})).into_response()
 }
 
+/// `true` bila nama model, alias atau combo masih menunjuk ke paling tidak satu provider aktif.
+pub fn reaches_enabled_provider(rt: &crate::state::Runtime, name: &str) -> bool {
+    use nr_core::model::{resolve, Resolved};
+    let combos = rt.combo_names();
+    match resolve(name, &rt.catalog, &rt.aliases, &combos) {
+        Resolved::Direct { provider, .. } => rt.provider_enabled(&provider),
+        Resolved::Combo(c) => nr_core::combo::flatten(&c, &rt.combo_members()).iter().any(|m| match resolve(m, &rt.catalog, &rt.aliases, &combos) {
+            Resolved::Direct { provider, .. } => rt.provider_enabled(&provider),
+            Resolved::Combo(_) => false,
+        }),
+    }
+}
+
 /// Daftar model yang bisa dipakai (koneksi aktif + combo + alias + model kustom).
+/// Provider yang dimatikan admin tidak ikut, begitu juga combo dan alias yang hanya
+/// menunjuk ke provider itu.
 pub fn model_ids(state: &AppState, key: Option<&crate::auth::VirtualKey>) -> Vec<(String, String)> {
     let rt = state.rt();
     let mut out: Vec<(String, String)> = Vec::new();
-    for c in rt.combos.keys() {
+    for c in rt.combos.keys().filter(|c| reaches_enabled_provider(&rt, c)) {
         out.push((c.clone(), "combo".into()));
     }
-    for a in rt.aliases.keys() {
+    for a in rt.aliases.keys().filter(|a| reaches_enabled_provider(&rt, a)) {
         out.push((a.clone(), "alias".into()));
     }
     let all = rt.settings.model_list_mode == "all";
     for p in rt.catalog.providers() {
         let connected = rt.connections.contains_key(&p.id) || p.auth_type == "none" && p.custom;
-        if !(connected || all) || !p.is_supported() {
+        if !(connected || all) || !p.is_supported() || !rt.provider_enabled(&p.id) {
             continue;
         }
         let prefix = p.alias.clone().unwrap_or_else(|| p.id.clone());
@@ -207,10 +233,15 @@ pub async fn ollama_tags(State(s): State<AppState>, headers: HeaderMap) -> Respo
 }
 
 async fn passthrough(state: AppState, headers: HeaderMap, peer: SocketAddr, endpoint: &str, path: &str, raw: Bytes) -> Response {
-    let mut ctx = match make_ctx(&state, &headers, &peer, None, endpoint, Format::Openai, raw, path.split('/').next().unwrap_or("call")).await {
+    let ctx = match make_ctx(&state, &headers, &peer, None, endpoint, Format::Openai, raw, path.split('/').next().unwrap_or("call")).await {
         Ok(c) => c,
         Err(r) => return r,
     };
+    passthrough_with(state, ctx, path).await
+}
+
+/// Teruskan endpoint OpenAI non-chat (`path` relatif terhadap base URL provider).
+pub async fn passthrough_with(state: AppState, mut ctx: ReqCtx, path: &str) -> Response {
     ctx.passthrough_path = Some(path.to_string());
     let body = match parse_json(&ctx) {
         Ok(b) => b,
@@ -220,11 +251,16 @@ async fn passthrough(state: AppState, headers: HeaderMap, peer: SocketAddr, endp
     if requested.is_empty() {
         return error_response(&ctx, 400, "field 'model' wajib diisi");
     }
+    if path == crate::systemone::PATH {
+        if let Err(e) = crate::systemone::validate(&body) {
+            return error_response(&ctx, 400, e);
+        }
+    }
     let span = ctx.span.clone();
     async move {
         let mut log = LogStart::new(&state, &ctx, &requested);
-        let budgets = match &ctx.key {
-            Some(k) => crate::budget::applicable(&state.db, &crate::budget::BudgetCtx { org_id: Some(k.org_id), key_id: Some(k.id), user_id: k.owner_user_id, team_id: k.team_id, project_id: k.project_id }).await.unwrap_or_default(),
+        let budgets = match pipeline::budget_ctx(&ctx) {
+            Some(bc) => crate::budget::applicable(&state.db, &bc).await.unwrap_or_default(),
             None => vec![],
         };
         if let Err(e) = crate::budget::check_scope(&budgets) {
@@ -252,15 +288,23 @@ async fn passthrough(state: AppState, headers: HeaderMap, peer: SocketAddr, endp
                 let bytes = s.resp.bytes().await.unwrap_or_default();
                 let ms = s.sent_at.elapsed().as_millis() as i64;
                 let is_json = ct.to_str().map(|c| c.contains("json")).unwrap_or(false);
+                let bytes = if is_json && path == crate::systemone::PATH {
+                    serde_json::from_slice::<Value>(&bytes).ok().map(|v| Bytes::from(crate::systemone::unwrap(v).to_string())).unwrap_or(bytes)
+                } else {
+                    bytes
+                };
                 let (usage, text) = if is_json {
                     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                    (Usage::from_openai(v.get("usage").unwrap_or(&Value::Null)), Some(String::from_utf8_lossy(&bytes).to_string()))
+                    let u = v.get("usage").unwrap_or(&Value::Null);
+                    let usage = if u.get("input_tokens").is_some() { Usage::from_claude(u) } else { Usage::from_openai(u) };
+                    (usage, Some(String::from_utf8_lossy(&bytes).to_string()))
                 } else {
                     (Usage { input_tokens: estimate_tokens(&body), ..Default::default() }, Some(format!("[{} bytes {}]", bytes.len(), ct.to_str().unwrap_or(""))))
                 };
                 finalize(&state, &ctx, log.0, &budgets, Some(&s.cand), usage, 0, 200, text, None, None, Some(ms)).await;
                 let mut r = Response::new(axum::body::Body::from(bytes));
                 r.headers_mut().insert(header::CONTENT_TYPE, ct);
+                pipeline::decorate(&mut r, &ctx, &s.cand);
                 r
             }
         }
@@ -278,9 +322,9 @@ impl LogStart {
         LogStart(crate::logs::LogRecord {
             id: uuid::Uuid::new_v4(),
             trace_id: Some(ctx.trace_id.clone()),
-            org_id: ctx.key.as_ref().map(|k| k.org_id),
+            org_id: ctx.key.as_ref().map(|k| k.org_id).or(ctx.actor.map(|a| a.org_id)),
             key_id: ctx.key.as_ref().map(|k| k.id),
-            user_id: ctx.key.as_ref().and_then(|k| k.owner_user_id),
+            user_id: ctx.key.as_ref().and_then(|k| k.owner_user_id).or(ctx.actor.map(|a| a.user_id)),
             team_id: ctx.key.as_ref().and_then(|k| k.team_id),
             project_id: ctx.key.as_ref().and_then(|k| k.project_id),
             endpoint: ctx.endpoint.clone(),
@@ -305,6 +349,11 @@ pub async fn images(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<So
 
 pub async fn speech(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {
     passthrough(s, headers, peer, "/v1/audio/speech", "audio/speech", raw).await
+}
+
+/// `POST /v1/systemone`: model keputusan System One, body diteruskan apa adanya.
+pub async fn systemone(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {
+    passthrough(s, headers, peer, "/v1/systemone", crate::systemone::PATH, raw).await
 }
 
 pub async fn moderations(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, raw: Bytes) -> Response {

@@ -12,10 +12,12 @@ pub mod fusion;
 pub mod login_guard;
 pub mod logs;
 pub mod mcp;
+pub mod openapi;
 pub mod pipeline;
 pub mod ratelimit;
 pub mod routes_v1;
 pub mod state;
+pub mod systemone;
 pub mod telemetry;
 
 use axum::http::{header, HeaderValue, Method, StatusCode};
@@ -100,12 +102,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/images/generations", post(v1::images))
         .route("/v1/audio/speech", post(v1::speech))
         .route("/v1/moderations", post(v1::moderations))
+        .route("/v1/systemone", post(v1::systemone))
         .route("/v1beta/models", get(v1::gemini_models))
         .route("/v1beta/models/{*rest}", post(v1::gemini))
         .route("/api/chat", post(v1::ollama_chat))
         .route("/v1/api/chat", post(v1::ollama_chat))
         .route("/api/tags", get(v1::ollama_tags))
         .route("/mcp", post(mcp::endpoint).get(mcp::endpoint_get))
+        .route("/openapi.json", get(openapi::openai_json))
+        .route("/openapi/openai.json", get(openapi::openai_json))
+        .route("/openapi/anthropic.json", get(openapi::anthropic_json))
         .route("/health", get(health))
         .route("/api/health", get(health))
         .route("/metrics", get(metrics_handler))

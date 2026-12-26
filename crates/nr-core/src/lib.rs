@@ -10,6 +10,7 @@
 //! - `translate` ↔ open-sse/translator/
 //! - `rtk`       ↔ open-sse/rtk/
 //! - `sse`       ↔ utilitas parsing SSE di open-sse/utils/
+//! - `tokens`    ↔ penghitung token untuk kalkulator (tambahan keiko)
 
 pub mod catalog;
 pub mod combo;
@@ -18,6 +19,7 @@ pub mod model;
 pub mod pricing;
 pub mod rtk;
 pub mod sse;
+pub mod tokens;
 pub mod translate;
 pub mod usage;
 

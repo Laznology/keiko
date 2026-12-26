@@ -135,6 +135,8 @@ pub struct Runtime {
     pub aliases: HashMap<String, String>,
     pub combos: HashMap<String, ComboDef>,
     pub disabled: HashSet<(String, String)>,
+    /// Provider yang dimatikan admin: modelnya tidak didaftar dan tidak dipanggil.
+    pub disabled_providers: HashSet<String>,
     pub settings: Settings,
     pub connections: HashMap<String, Vec<Connection>>,
 }
@@ -145,6 +147,11 @@ impl Runtime {
     }
     pub fn combo_members(&self) -> HashMap<String, Vec<String>> {
         self.combos.iter().map(|(k, v)| (k.clone(), v.models.clone())).collect()
+    }
+    /// `false` bila admin mematikan provider ini. `id` boleh id kanonik atau aliasnya.
+    pub fn provider_enabled(&self, id: &str) -> bool {
+        let canonical = self.catalog.get(id).map(|p| p.id.as_str()).unwrap_or(id);
+        !self.disabled_providers.contains(canonical)
     }
 }
 
@@ -277,6 +284,7 @@ pub async fn load_runtime(db: &PgPool, crypto: &Crypto) -> anyhow::Result<Runtim
     let aliases: Vec<(String, String)> = sqlx::query_as("SELECT alias, target FROM model_aliases").fetch_all(db).await?;
     let combos: Vec<ComboRow> = sqlx::query_as("SELECT name, strategy, models, config FROM combos").fetch_all(db).await?;
     let disabled: Vec<(String, String)> = sqlx::query_as("SELECT provider_id, model_id FROM disabled_models").fetch_all(db).await?;
+    let disabled_providers: Vec<(String,)> = sqlx::query_as("SELECT provider_id FROM disabled_providers").fetch_all(db).await?;
     let conns: Vec<ConnRow> = sqlx::query_as(
         "SELECT id, provider_id, name, auth_type, secret_enc, refresh_token_enc, token_expires_at, oauth_token_url, oauth_client_id, base_url_override, extra_headers, proxy_url, priority FROM provider_connections WHERE is_active ORDER BY priority ASC, created_at ASC",
     )
@@ -301,6 +309,7 @@ pub async fn load_runtime(db: &PgPool, crypto: &Crypto) -> anyhow::Result<Runtim
             priority: c.priority,
         });
     }
+    let disabled_providers: HashSet<String> = disabled_providers.into_iter().map(|(p,)| catalog.get(&p).map(|d| d.id.clone()).unwrap_or(p)).collect();
     Ok(Runtime {
         catalog,
         pricing,
@@ -310,6 +319,7 @@ pub async fn load_runtime(db: &PgPool, crypto: &Crypto) -> anyhow::Result<Runtim
             .map(|c| (c.name.clone(), ComboDef { name: c.name, strategy: Strategy::parse(&c.strategy), models: c.models, config: c.config }))
             .collect(),
         disabled: disabled.into_iter().collect(),
+        disabled_providers,
         settings: load_settings(db).await?,
         connections,
     })

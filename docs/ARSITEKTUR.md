@@ -58,6 +58,7 @@ Gateway adalah satu biner. Semua state routing yang sering dibaca (katalog, comb
 | `provider_connections` | Akun upstream; API key, access token dan refresh token terenkripsi AES-256-GCM |
 | `provider_nodes`, `custom_models` | Provider kustom (deployment sendiri) dan model kustom |
 | `combos`, `model_aliases`, `disabled_models`, `pricing_overrides`, `settings` | Konfigurasi routing dan harga |
+| `disabled_providers` | Provider yang dimatikan admin: hilang dari semua daftar model dan ditolak di setiap jalur pemanggilan |
 | `request_logs` | Satu baris per request: token input/output/cache read/cache write/reasoning, biaya, latensi total, TTFT, latensi upstream, daftar percobaan, header tersamar, body request mentah (JSONB atau teks), body respons, IP, user agent, trace id |
 | `mcp_servers`, `mcp_call_logs` | Server MCP upstream (header/env terenkripsi) dan audit pemanggilan tool |
 | `audit_logs` | Jejak perubahan oleh admin dan peristiwa login, beserta IP |
@@ -76,7 +77,8 @@ Status: **Diporting** = perilaku setara; **Sebagian** = inti ada, detail tertent
 | `/v1beta/models/*` gaya Gemini | `src/app/api/v1beta` | `routes_v1::gemini`, `gemini_models` | Diporting |
 | `/v1/models` + combo | `src/app/api/v1/models` | `routes_v1::list_models`, `get_model` | Diporting |
 | Embeddings, image generation, TTS | `open-sse/handlers/` | `routes_v1::embeddings`, `images`, `speech`, `moderations` (passthrough provider OpenAI-compatible) | Sebagian |
-| STT, video, web search, web fetch, System One | `open-sse/handlers/` | – | Belum |
+| System One (model keputusan Clef, Jev, Drex, v1m) | `open-sse/handlers/systemoneCore.js` | `routes_v1::systemone`, `systemone.rs` (jalur per provider, body diteruskan, amplop `result` Cloudflare dibuka) | Diporting; kebijakan smart-switch di combo belum |
+| STT, video, web search, web fetch | `open-sse/handlers/` | – | Belum |
 | Registry provider (≈150) | `open-sse/providers/registry/` | `catalog/providers.json` via `nr_core::catalog` | Diporting sebagai data; 96 provider dapat dirutekan |
 | Translator OpenAI ↔ Claude ↔ Gemini ↔ Responses ↔ Ollama | `open-sse/translator/` | `nr_core::translate::{claude, gemini, responses, ollama}` (request, respons, stream) | Diporting |
 | Codex dengan akun ChatGPT | `open-sse/executors/codex.js` | `nr_gateway::codex` (body, header akun, stream dirangkai untuk klien non-stream) | Sebagian: gambar, STT, dan gambar dari URL luar belum |
@@ -114,7 +116,8 @@ Status: **Diporting** = perilaku setara; **Sebagian** = inti ada, detail tertent
 | CLI npm + tray | `cli/` | Biner `ninerouter-gateway` + Docker | Belum |
 | Skills `SKILL.md` | `skills/` | – | Belum |
 | Dashboard providers, combos, endpoint, usage, settings, console log | `src/app/(dashboard)` | `dashboard/src/app/dashboard/*` | Diporting dengan desain baru |
-| Dashboard translator playground, proxy pools, mitm, cli-tools, skills | `src/app/(dashboard)` | – | Belum |
+| Dashboard playground | `src/app/(dashboard)` | Halaman Playground (`/admin/api/playground/*`) | Diporting dan diperluas: chat format OpenAI atau Anthropic, gambar, embedding, suara, moderasi, System One |
+| Dashboard translator, proxy pools, mitm, cli-tools, skills | `src/app/(dashboard)` | – | Belum |
 
 ## Pemetaan fitur baru
 
@@ -133,15 +136,19 @@ Status: **Diporting** = perilaku setara; **Sebagian** = inti ada, detail tertent
 | Log per request (token input/output/cache, body mentah, waktu respons) | `logs.rs`, `pipeline::finalize`, `admin::observe::get_log`, dialog detail di halaman Request logs |
 | Strategi combo tambahan: weighted, cheapest, least-latency | `nr_core::combo` |
 | Peringatan budget via webhook | `alerts.rs` |
+| Provider aktif/nonaktif | Tabel `disabled_providers`, `Runtime::provider_enabled`, `routes_v1::model_ids` (combo dan alias yang hanya menunjuk ke provider mati ikut disembunyikan), `pipeline::attempt_all`, `PUT /admin/api/catalog/providers/{id}/state`, grid kartu di halaman Providers |
+| Playground | `admin::playground` menjalankan pipeline `/v1` dengan sesi dashboard; budget organisasi dan pengguna berlaku, log memakai user agent `keiko-playground` |
+| Kalkulator token | `nr_core::tokens` (tiktoken `o200k_base`/`cl100k_base`, persis untuk model OpenAI, perkiraan untuk lainnya), `POST /admin/api/tokens/count`, halaman Token calculator |
+| Docs OpenAPI | `openapi.rs`: `GET /openapi.json` (kompatibel OpenAI) dan `/openapi/anthropic.json` dengan base URL dari `PUBLIC_GATEWAY_URL` atau header request, halaman API docs |
 
 ## Status pengujian
 
 Dijalankan di lingkungan pengembangan dengan PostgreSQL 16 lokal:
 
-- `cargo test -p nr-core`: 37 tes unit (translator request/respons/stream tiap format, usage dan cache token, harga, glob, cooldown, combo, RTK, SSE parser).
-- `cargo test -p nr-gateway`: 14 tes unit + 21 tes integrasi end-to-end: login ChatGPT dan chat lewat Codex tiruan, refresh token sekali pakai saat request paralel, penguncian login per akun dan per IP, tebakan paralel, kebijakan dan kewajiban ganti password, audit login, auth key dan kontrol akses model, fallback akun dan cooldown 429, fallback combo lintas provider dengan error 401 dan error konteks, terjemahan OpenAI→Anthropic non-stream dan stream dengan token cache, klien Anthropic stream→upstream OpenAI, budget key memblokir setelah limit, log request lengkap (body mentah, header tersamar, latensi, TTFT, trace id), budget model memicu fallback combo, rate limit RPM, passthrough embeddings, MCP gateway (initialize, tools/list terfilter, tools/call, penolakan kebijakan, audit), RBAC member vs admin, daftar model dan health, klien Gemini (non-stream dan stream) dan klien Ollama (non-stream dan NDJSON) ke upstream OpenAI.
+- `cargo test -p nr-core`: 39 tes unit (termasuk hitungan token OpenAI yang persis) (translator request/respons/stream tiap format, usage dan cache token, harga, glob, cooldown, combo, RTK, SSE parser).
+- `cargo test -p nr-gateway`: 17 tes unit + 25 tes integrasi end-to-end: provider nonaktif disembunyikan dari daftar model OpenAI, Gemini dan Ollama serta ditolak secara langsung, lewat alias, combo, fallback ad-hoc, embeddings dan `/v1/messages`; playground dengan sesi (RBAC, stream, log, budget pengguna); kalkulator token dan dokumen OpenAPI; System One; login ChatGPT dan chat lewat Codex tiruan, refresh token sekali pakai saat request paralel, penguncian login per akun dan per IP, tebakan paralel, kebijakan dan kewajiban ganti password, audit login, auth key dan kontrol akses model, fallback akun dan cooldown 429, fallback combo lintas provider dengan error 401 dan error konteks, terjemahan OpenAI→Anthropic non-stream dan stream dengan token cache, klien Anthropic stream→upstream OpenAI, budget key memblokir setelah limit, log request lengkap (body mentah, header tersamar, latensi, TTFT, trace id), budget model memicu fallback combo, rate limit RPM, passthrough embeddings, MCP gateway (initialize, tools/list terfilter, tools/call, penolakan kebijakan, audit), RBAC member vs admin, daftar model dan health, klien Gemini (non-stream dan stream) dan klien Ollama (non-stream dan NDJSON) ke upstream OpenAI.
 - `cargo clippy --workspace --all-targets`: 0 peringatan.
-- Dashboard: `next build` (TypeScript strict) lulus; login, penguncian, ganti password dan semua halaman dicek di browser terhadap gateway yang berjalan.
+- Dashboard: `pnpm typecheck` dan `pnpm build` lulus; image Docker dashboard dibangun dengan pnpm. Endpoint playground, kalkulator token, docs dan saklar provider dicek lewat proxy dashboard terhadap gateway yang berjalan dan upstream tiruan.
 - Ekspor OTLP dicek dengan penerima OTLP/HTTP tiruan: span terkirim dengan atribut `gen_ai.*` dan trace id dari `traceparent` dipertahankan; `/metrics` memuat `nr_requests_total` dan `nr_tokens_total`.
 
 Belum diuji: login dan chat dengan akun ChatGPT sungguhan, provider sungguhan (tanpa API key), alur SSO OIDC dengan IdP sungguhan, server MCP stdio, refresh token OAuth, strategi smart dan fusion terhadap model sungguhan, upstream berformat Gemini dan Responses (hanya translator unitnya yang diuji).

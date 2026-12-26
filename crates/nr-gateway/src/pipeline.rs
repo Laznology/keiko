@@ -49,6 +49,15 @@ pub struct ReqCtx {
     pub span: tracing::Span,
     /// Path endpoint OpenAI selain chat (embeddings, images, audio) untuk mode passthrough.
     pub passthrough_path: Option<String>,
+    /// Pengguna dashboard untuk request playground, yang datang tanpa virtual key.
+    pub actor: Option<Actor>,
+}
+
+/// Pengguna dashboard yang memanggil model lewat playground.
+#[derive(Clone, Copy, Debug)]
+pub struct Actor {
+    pub user_id: Uuid,
+    pub org_id: Uuid,
 }
 
 #[derive(Debug, Clone)]
@@ -113,9 +122,9 @@ fn base_log(state: &AppState, ctx: &ReqCtx, requested: &str, stream: bool) -> Lo
     LogRecord {
         id: Uuid::new_v4(),
         trace_id: Some(ctx.trace_id.clone()),
-        org_id: ctx.key.as_ref().map(|k| k.org_id),
+        org_id: ctx.key.as_ref().map(|k| k.org_id).or(ctx.actor.map(|a| a.org_id)),
         key_id: ctx.key.as_ref().map(|k| k.id),
-        user_id: ctx.key.as_ref().and_then(|k| k.owner_user_id),
+        user_id: ctx.key.as_ref().and_then(|k| k.owner_user_id).or(ctx.actor.map(|a| a.user_id)),
         team_id: ctx.key.as_ref().and_then(|k| k.team_id),
         project_id: ctx.key.as_ref().and_then(|k| k.project_id),
         endpoint: ctx.endpoint.clone(),
@@ -131,8 +140,10 @@ fn base_log(state: &AppState, ctx: &ReqCtx, requested: &str, stream: bool) -> Lo
     }
 }
 
-fn budget_ctx(k: &Option<Arc<VirtualKey>>) -> Option<BudgetCtx> {
-    k.as_ref().map(|k| BudgetCtx { org_id: Some(k.org_id), key_id: Some(k.id), user_id: k.owner_user_id, team_id: k.team_id, project_id: k.project_id })
+/// Cakupan budget request: dari virtual key, atau dari organisasi dan pengguna playground.
+pub fn budget_ctx(ctx: &ReqCtx) -> Option<BudgetCtx> {
+    let by_key = ctx.key.as_ref().map(|k: &Arc<VirtualKey>| BudgetCtx { org_id: Some(k.org_id), key_id: Some(k.id), user_id: k.owner_user_id, team_id: k.team_id, project_id: k.project_id });
+    by_key.or_else(|| ctx.actor.map(|a| BudgetCtx { org_id: Some(a.org_id), key_id: None, user_id: Some(a.user_id), team_id: None, project_id: None }))
 }
 
 /// Ekspansi nama model menjadi kandidat (provider, model) dan info combo.
@@ -239,6 +250,11 @@ pub async fn attempt_all(
                 continue;
             }
         }
+        if !rt.provider_enabled(&cand.provider) {
+            attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), status: 403, error: Some("provider dinonaktifkan".into()), ..Default::default() });
+            last = Failure { status: 403, message: format!("provider {} sedang dinonaktifkan", cand.provider) };
+            continue;
+        }
         if rt.disabled.contains(&(cand.provider.clone(), cand.model.clone())) {
             attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), status: 404, error: Some("model dinonaktifkan".into()), ..Default::default() });
             continue;
@@ -254,15 +270,25 @@ pub async fn attempt_all(
             continue;
         };
         let up_fmt = pdef.wire_format();
-        if ctx.passthrough_path.is_some() && !matches!(up_fmt, Format::Openai | Format::Ollama) {
+        let systemone = ctx.passthrough_path.as_deref() == Some(crate::systemone::PATH);
+        if systemone && !crate::systemone::supports(&pdef.id) {
+            attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), status: 501, error: Some("provider tidak punya jalur System One".into()), ..Default::default() });
+            last = Failure { status: 501, message: format!("provider {} tidak mendukung System One", pdef.id) };
+            continue;
+        }
+        if ctx.passthrough_path.is_some() && !systemone && !matches!(up_fmt, Format::Openai | Format::Ollama) {
             attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), status: 501, error: Some("endpoint ini hanya untuk provider OpenAI-compatible".into()), ..Default::default() });
             last = Failure { status: 501, message: format!("provider {} tidak mendukung endpoint {}", pdef.id, ctx.endpoint) };
             continue;
         }
-        let body_up = translated
+        let body_up = if systemone {
+            Ok(client_body.clone())
+        } else {
+            translated
             .entry(up_fmt.as_str().to_string())
             .or_insert_with(|| translate::translate_request(client_fmt, &up_fmt, client_body.clone()).map_err(|e| e.to_string()))
-            .clone();
+            .clone()
+        };
         let body_up = match body_up {
             Ok(b) => b,
             Err(e) => {
@@ -283,9 +309,14 @@ pub async fn attempt_all(
                 Some(c) => Some(state.ensure_fresh(&c).await),
                 None => None,
             };
-            let target = match executor::build(&pdef, conn.as_ref(), &cand.model, body_up.clone(), stream) {
+            let built = if systemone {
+                crate::systemone::url(&pdef.id, conn.as_ref(), &cand.model).map(|url| executor::Target { url, headers: executor::headers_for(&pdef, conn.as_ref(), &Format::Openai, false), body: crate::systemone::body(&body_up, &cand.model) })
+            } else {
+                executor::build(&pdef, conn.as_ref(), &cand.model, body_up.clone(), stream)
+            };
+            let target = match built {
                 Ok(mut t) => {
-                    if let Some(p) = &ctx.passthrough_path {
+                    if let Some(p) = ctx.passthrough_path.as_ref().filter(|_| !systemone) {
                         let base = conn.as_ref().and_then(|c| c.base_url_override.clone()).or_else(|| pdef.base_url.clone()).unwrap_or_default();
                         t.url = executor::sibling_url(&base, p);
                         if let Some(o) = t.body.as_object_mut() {
@@ -466,7 +497,7 @@ pub async fn chat(state: AppState, ctx: ReqCtx, mut body: Value, model_override:
     }
     ctx.span.record("gen_ai.request.model", tracing::field::display(&requested));
     let mut log = base_log(&state, &ctx, &requested, stream);
-    let budgets = match budget_ctx(&ctx.key) {
+    let budgets = match budget_ctx(&ctx) {
         Some(bc) => budget::applicable(&state.db, &bc).await.unwrap_or_default(),
         None => vec![],
     };
@@ -560,7 +591,8 @@ async fn nonstream_response(state: AppState, ctx: ReqCtx, log: LogRecord, budget
     r
 }
 
-fn decorate(r: &mut Response, ctx: &ReqCtx, c: &Candidate) {
+/// Header trace, provider dan model yang menjawab.
+pub fn decorate(r: &mut Response, ctx: &ReqCtx, c: &Candidate) {
     let h = r.headers_mut();
     for (k, v) in [("x-9r-trace-id", ctx.trace_id.clone()), ("x-9r-provider", c.provider.clone()), ("x-9r-model", c.model.clone())] {
         if let Ok(val) = HeaderValue::from_str(&v) {

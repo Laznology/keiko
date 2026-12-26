@@ -15,7 +15,7 @@ import { full, num } from "@/lib/format";
 import type { Model, PriceOverride, Provider } from "@/lib/types";
 
 const PAGE = 100;
-const kinds = [["llm", "Chat"], ["embedding", "Embedding"], ["image", "Image"], ["tts", "Speech"], ["stt", "Transcription"], ["video", "Video"]] as const;
+const kinds = [["llm", "Chat"], ["embedding", "Embedding"], ["image", "Image"], ["tts", "Speech"], ["stt", "Transcription"], ["video", "Video"], ["systemone", "System One"]] as const;
 const price = (n: number | undefined) => (n === undefined ? <span className="text-muted-foreground">Unknown</span> : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 3 })}`);
 
 export function Models() {

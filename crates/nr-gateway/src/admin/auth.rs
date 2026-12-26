@@ -28,9 +28,13 @@ pub async fn login(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<Soc
         return Err(ApiError::bad("email tidak valid"));
     }
     let ip = login_guard::client_ip(&s.cfg, &headers, &peer);
-    let ip_text = ip.to_string();
+    let ip_text = ip.map(|ip| ip.to_string());
+    let ip_text = ip_text.as_deref();
     let settings = s.rt().settings.clone();
-    let by_ip = Attempt::ip(&s.db, &settings, &ip).await?;
+    let by_ip = match ip {
+        Some(ip) => Some(Attempt::ip(&s.db, &settings, &ip).await?),
+        None => None,
+    };
     let by_email = Attempt::account(&s.db, &settings, login_guard::email_key(&email)).await?;
 
     let row: Option<LoginRow> = sqlx::query_as("SELECT id, org_id, role, password_hash, status, name, must_change_password FROM users WHERE email = $1").bind(&email).fetch_optional(&s.db).await?;
@@ -38,20 +42,25 @@ pub async fn login(State(s): State<AppState>, ConnectInfo(peer): ConnectInfo<Soc
     let matches = verify_password_blocking(&r.password, hash).await;
     let actor = row.as_ref().map(|u| u.0);
     let Some((id, org, role, _, _, name, must_change)) = row.filter(|u| matches && u.3.is_some() && u.4 == "active") else {
-        super::record(&s, actor, "auth.login_failed", &email, json!({}), Some(&ip_text)).await;
-        let ip_locked = by_ip.fail(&s.db).await?;
+        super::record(&s, actor, "auth.login_failed", &email, json!({}), ip_text).await;
+        let ip_locked = match &by_ip {
+            Some(a) => a.fail(&s.db).await?,
+            None => false,
+        };
         if by_email.fail(&s.db).await? {
-            super::record(&s, actor, "auth.locked", &email, json!({"scope": "account", "minutes": settings.login_lockout_minutes}), Some(&ip_text)).await;
+            super::record(&s, actor, "auth.locked", &email, json!({"scope": "account", "minutes": settings.login_lockout_minutes}), ip_text).await;
         }
-        if ip_locked {
-            super::record(&s, None, "auth.locked", &ip_text, json!({"scope": "ip", "minutes": settings.login_lockout_minutes}), Some(&ip_text)).await;
+        if let (true, Some(t)) = (ip_locked, ip_text) {
+            super::record(&s, None, "auth.locked", t, json!({"scope": "ip", "minutes": settings.login_lockout_minutes}), ip_text).await;
         }
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "email atau password salah").with_code("invalid_credentials"));
     };
     by_email.clear(&s.db).await?;
-    by_ip.release(&s.db).await?;
+    if let Some(a) = &by_ip {
+        a.release(&s.db).await?;
+    }
     sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1").bind(id).execute(&s.db).await?;
-    super::record(&s, Some(id), "auth.login", &email, json!({"method": "password"}), Some(&ip_text)).await;
+    super::record(&s, Some(id), "auth.login", &email, json!({"method": "password"}), ip_text).await;
     let token = issue_jwt(&s.cfg.jwt_secret, id, org, Role::parse(&role), 12, false);
     Ok(Json(json!({"token": token, "user": {"id": id, "email": email, "name": name, "role": role, "org_id": org, "must_change_password": must_change}})))
 }
@@ -163,8 +172,8 @@ pub async fn oidc_callback(State(s): State<AppState>, ConnectInfo(peer): Connect
             (id, org, role.as_str().to_string())
         }
     };
-    let ip = login_guard::client_ip(&s.cfg, &headers, &peer).to_string();
-    super::record(&s, Some(id), "auth.login", &email, json!({"method": "oidc"}), Some(&ip)).await;
+    let ip = login_guard::client_ip(&s.cfg, &headers, &peer).map(|ip| ip.to_string());
+    super::record(&s, Some(id), "auth.login", &email, json!({"method": "oidc"}), ip.as_deref()).await;
     let token = issue_jwt(&s.cfg.jwt_secret, id, org, Role::parse(&role), 12, true);
     Ok(Redirect::to(&format!("{}/login/callback#token={}", s.cfg.dashboard_url.trim_end_matches('/'), token)).into_response())
 }

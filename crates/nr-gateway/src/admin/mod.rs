@@ -5,6 +5,8 @@ pub mod auth;
 pub mod keys;
 pub mod observe;
 pub mod org;
+pub mod playground;
+pub mod tools;
 pub mod providers;
 
 use axum::routing::{delete, get, patch, post, put};
@@ -42,6 +44,7 @@ pub fn router() -> Router<AppState> {
         .route("/budgets/{id}/reset", post(keys::reset_budget))
         .route("/catalog/providers", get(providers::catalog_providers))
         .route("/catalog/models", get(providers::catalog_models))
+        .route("/catalog/providers/{id}/state", put(providers::set_provider_state))
         .route("/connections", get(providers::list_connections).post(providers::create_connection))
         .route("/connections/chatgpt/start", post(providers::start_chatgpt))
         .route("/connections/chatgpt/finish", post(providers::finish_chatgpt))
@@ -70,6 +73,15 @@ pub fn router() -> Router<AppState> {
         .route("/audit", get(observe::audit_logs))
         .route("/system", get(observe::system))
         .route("/settings/reload", put(providers::reload))
+        .route("/tokens/count", post(tools::count_tokens))
+        .route("/docs/openapi", get(crate::openapi::for_dashboard))
+        .route("/playground/chat/completions", post(playground::chat))
+        .route("/playground/messages", post(playground::messages))
+        .route("/playground/embeddings", post(playground::embeddings))
+        .route("/playground/images/generations", post(playground::images))
+        .route("/playground/audio/speech", post(playground::speech))
+        .route("/playground/moderations", post(playground::moderations))
+        .route("/playground/systemone", post(playground::systemone))
 }
 
 /// Catat aksi admin ke audit log.

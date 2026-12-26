@@ -22,12 +22,23 @@ export function cookieOptions(maxAge = SESSION_SECONDS) {
   };
 }
 
+/**
+ * The visitor's IP, or null when it can't be trusted. A browser can send its own
+ * `X-Forwarded-For`, and Next.js keeps it as is, so the header only counts when
+ * `NR_TRUST_PROXY=true` says a reverse proxy in front of the dashboard adds it.
+ * The last entry is the one that proxy added.
+ */
+export function clientIp(client?: Headers) {
+  if (process.env.NR_TRUST_PROXY !== "true") return null;
+  return client?.get("x-forwarded-for")?.split(",").at(-1)?.trim() || null;
+}
+
 /** Calls the admin API. `path` starts after `/admin/api`. */
 export function gateway(path: string, init: RequestInit & { token?: string; client?: Headers } = {}) {
   const { token, client, ...rest } = init;
   const headers = new Headers(rest.headers);
   if (token) headers.set("authorization", `Bearer ${token}`);
-  const ip = client?.get("x-forwarded-for");
+  const ip = clientIp(client);
   if (ip) headers.set("x-forwarded-for", ip);
   if (process.env.NR_PROXY_SECRET) headers.set("x-nr-proxy-secret", process.env.NR_PROXY_SECRET);
   return fetch(`${GATEWAY}/admin/api${path}`, { ...rest, headers, cache: "no-store" });
@@ -38,14 +49,16 @@ export function gatewayDown() {
 }
 
 /**
- * CSRF guard for state-changing requests. Browsers always send Origin on them,
- * so a missing or foreign Origin is refused.
+ * CSRF guard for state-changing requests. A foreign Origin is refused. Recent Chromium
+ * leaves Origin off same-origin requests, so without it the browser's own
+ * `Sec-Fetch-Site`, which page scripts can't set, has to say `same-origin`.
  */
 export function sameOrigin(req: NextRequest) {
   const origin = req.headers.get("origin");
+  if (origin === null) return req.headers.get("sec-fetch-site") === "same-origin";
   const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host");
   try {
-    return origin !== null && new URL(origin).host === host;
+    return new URL(origin).host === host;
   } catch {
     return false;
   }

@@ -35,7 +35,9 @@ Login pertama memakai `INITIAL_ADMIN_EMAIL` dan `INITIAL_PASSWORD`. Password itu
 - Password minimal 12 karakter, tidak boleh umum, memuat email, atau mengulang 5 password terakhir.
 - Login berhasil, gagal, dan terkunci tercatat di **Audit log** beserta IP.
 - Isi `NR_PROXY_SECRET` dengan nilai yang sama di gateway dan dashboard. Tanpa itu, semua login lewat dashboard terhitung dari satu IP, yaitu IP dashboard.
-- Di belakang HTTPS, set `NR_COOKIE_SECURE=true`. Reverse proxy harus menambahkan `X-Forwarded-For`, dan port 3000 jangan dibuka langsung ke internet karena header itu bisa dipalsukan.
+- Di belakang HTTPS, set `NR_COOKIE_SECURE=true`.
+- Bila dashboard berada di belakang reverse proxy yang menambahkan `X-Forwarded-For` (Caddy, nginx, Traefik), set `NR_TRUST_PROXY=true` di dashboard agar IP pengguna tercatat dan batas per IP berlaku. Dengan itu port 3000 jangan dibuka langsung ke internet, karena browser bisa memalsukan header tersebut.
+- Tanpa `NR_TRUST_PROXY`, dashboard tidak meneruskan `X-Forwarded-For` dari browser. Login lewat dashboard lalu hanya dibatasi per akun, dan audit mencatatnya tanpa IP.
 - `PUBLIC_GATEWAY_URL` adalah alamat gateway yang ditampilkan di halaman **Integrations**.
 
 Bila satu-satunya owner terkunci, buka dari database:
@@ -46,15 +48,15 @@ docker compose exec postgres psql -U ninerouter -c "DELETE FROM login_throttle"
 
 ## Menjalankan dari source
 
-Kebutuhan: Rust 1.80+, Node 22+, PostgreSQL 14+.
+Kebutuhan: Rust 1.80+, Node 22+ dengan pnpm 10 (`corepack enable`, atau `npm install -g pnpm` di Node 25+ yang tidak lagi membawa corepack), PostgreSQL 14+.
 
 ```bash
 export DATABASE_URL=postgres://postgres:postgres@localhost:5432/ninerouter
 cargo run --release -p nr-gateway
 
 cd dashboard
-npm ci
-GATEWAY_URL=http://localhost:20128 npm run dev
+pnpm install
+GATEWAY_URL=http://localhost:20128 pnpm dev
 ```
 
 ## Contoh pemakaian
@@ -74,6 +76,8 @@ client = OpenAI(base_url="http://localhost:20128/v1", api_key="sk-9r-...")
 ```
 
 Klien Anthropic, Google GenAI, LiteLLM, LangChain, Claude Code dan Codex cukup diarahkan ke base URL gateway; cuplikan lengkap ada di halaman **Integrations** dashboard.
+
+Dokumen OpenAPI ada di `GET /openapi.json` (kompatibel OpenAI) dan `GET /openapi/anthropic.json`, dengan base URL dari `PUBLIC_GATEWAY_URL` bila diatur; halaman **API docs** di dashboard menampilkannya. Model bisa dicoba tanpa virtual key di halaman **Playground**, dan token dihitung di **Token calculator**.
 
 ## Tes
 

@@ -210,9 +210,13 @@ async function copyText(text: string) {
   area.remove();
 }
 
+/**
+ * Preformatted text that scrolls inside its own box. Inline-size containment keeps a long
+ * line, such as a streamed body, from widening the panel or drawer around it.
+ */
 export function Code({ text, className }: { text: string; className?: string }) {
   return (
-    <pre tabIndex={0} className={cn("max-h-96 overflow-auto rounded-md border bg-background p-3 font-mono text-xs leading-5 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50", className)}>
+    <pre tabIndex={0} className={cn("max-h-96 w-full overflow-auto rounded-md border bg-background p-3 font-mono text-xs leading-5 outline-none contain-inline-size focus-visible:ring-[3px] focus-visible:ring-ring/50", className)}>
       {text}
     </pre>
   );
