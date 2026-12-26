@@ -123,15 +123,23 @@ pub async fn purge(db: &PgPool) -> Result<(), sqlx::Error> {
 /// IP klien untuk pembatasan dan audit. `X-Forwarded-For` hanya dipercaya dari loopback
 /// atau dari dashboard yang membawa `NR_PROXY_SECRET`; yang diambil entri terakhir,
 /// yaitu yang ditambahkan proxy terdekat.
-pub fn client_ip(cfg: &Config, headers: &HeaderMap, peer: &SocketAddr) -> IpAddr {
+///
+/// `None` berarti IP pengguna tidak diketahui: dashboard membawa secret tetapi tidak
+/// mengirim `X-Forwarded-For`, karena tidak ada reverse proxy tepercaya di depannya
+/// (`NR_TRUST_PROXY` tidak diset). IP koneksi saat itu milik dashboard, bukan pengguna,
+/// jadi tidak dipakai untuk batas per IP maupun audit.
+pub fn client_ip(cfg: &Config, headers: &HeaderMap, peer: &SocketAddr) -> Option<IpAddr> {
     let sent = headers.get("x-nr-proxy-secret").map(|v| Sha256::digest(v.as_bytes()));
     let by_secret = cfg.proxy_secret.as_deref().is_some_and(|s| sent == Some(Sha256::digest(s.as_bytes())));
     if by_secret || peer.ip().is_loopback() {
         if let Some(ip) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next()).and_then(|v| v.trim().parse::<IpAddr>().ok()) {
-            return ip.to_canonical();
+            return Some(ip.to_canonical());
         }
     }
-    peer.ip().to_canonical()
+    if by_secret {
+        return None;
+    }
+    Some(peer.ip().to_canonical())
 }
 
 /// Cek kebijakan password yang tidak butuh database.
@@ -195,14 +203,19 @@ mod tests {
         let mut cfg = Config::for_tests("postgres://x");
         cfg.proxy_secret = Some("rahasia-proxy".into());
         let peer: SocketAddr = "172.20.0.5:4000".parse().unwrap();
+        let ip = |h: &HeaderMap, p: &SocketAddr| client_ip(&cfg, h, p).map(|i| i.to_string());
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-for", "1.1.1.1, 203.0.113.9".parse().unwrap());
-        assert_eq!(client_ip(&cfg, &h, &peer).to_string(), "172.20.0.5");
+        assert_eq!(ip(&h, &peer).as_deref(), Some("172.20.0.5"));
         h.insert("x-nr-proxy-secret", "salah".parse().unwrap());
-        assert_eq!(client_ip(&cfg, &h, &peer).to_string(), "172.20.0.5");
+        assert_eq!(ip(&h, &peer).as_deref(), Some("172.20.0.5"));
         h.insert("x-nr-proxy-secret", "rahasia-proxy".parse().unwrap());
-        assert_eq!(client_ip(&cfg, &h, &peer).to_string(), "203.0.113.9");
-        assert_eq!(client_ip(&cfg, &h, &"127.0.0.1:1".parse().unwrap()).to_string(), "203.0.113.9");
+        assert_eq!(ip(&h, &peer).as_deref(), Some("203.0.113.9"));
+        assert_eq!(ip(&h, &"127.0.0.1:1".parse().unwrap()).as_deref(), Some("203.0.113.9"));
+        h.remove("x-forwarded-for");
+        assert_eq!(ip(&h, &peer), None, "dashboard tanpa proxy tepercaya tidak tahu IP pengguna");
+        h.remove("x-nr-proxy-secret");
+        assert_eq!(ip(&h, &peer).as_deref(), Some("172.20.0.5"));
     }
 
     #[test]

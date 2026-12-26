@@ -155,6 +155,9 @@ struct Env {
     http: reqwest::Client,
 }
 
+/// Secret bersama gateway dan dashboard di lingkungan tes.
+const PROXY_SECRET: &str = "rahasia-dashboard-tes";
+
 async fn setup() -> Env {
     let admin_url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://postgres@127.0.0.1:5433/postgres".into());
     let name = format!("nrtest_{}", uuid::Uuid::new_v4().simple());
@@ -165,6 +168,7 @@ async fn setup() -> Env {
     let (mock, mock_state) = spawn_mock().await;
     let mut cfg = Config::for_tests(u.as_str());
     cfg.openai_auth_url = mock.clone();
+    cfg.proxy_secret = Some(PROXY_SECRET.into());
     let (state, _) = nr_gateway::build_state(cfg, None).await.unwrap();
     let app = nr_gateway::build_router(state);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -522,6 +526,33 @@ async fn one_ip_cannot_spray_many_accounts() {
     }
     assert_eq!(spray("203.0.113.7", 99).await, 429);
     assert_eq!(spray("203.0.113.8", 99).await, 401, "IP lain tidak ikut terkunci");
+}
+
+/// Dashboard tanpa reverse proxy tepercaya tidak meneruskan `X-Forwarded-For`, sehingga
+/// gateway tidak tahu IP pengguna. Batas per IP tidak boleh menyatukan semua pengguna
+/// dashboard, dan audit tidak boleh mencatat IP dashboard sebagai IP mereka.
+#[tokio::test]
+async fn dashboard_without_a_trusted_proxy_has_no_client_ip() {
+    let e = setup().await;
+    let via_dashboard = |n: usize| {
+        let (http, url) = (e.http.clone(), format!("{}/admin/api/auth/login", e.gw));
+        async move { http.post(url).header("x-nr-proxy-secret", PROXY_SECRET).json(&json!({"email": format!("orang{n}@test.local"), "password": "x"})).send().await.unwrap().status() }
+    };
+    for n in 0..55 {
+        assert_eq!(via_dashboard(n).await, 401, "percobaan ke-{n}");
+    }
+    for _ in 1..5 {
+        assert_eq!(via_dashboard(0).await, 401);
+    }
+    assert_eq!(via_dashboard(0).await, 429, "batas per akun tetap berlaku");
+    let audit = e.admin_get("/audit?action=auth.login_failed&q=orang7%40").await;
+    let rows = audit.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["ip"].is_null(), "IP dashboard tidak dicatat sebagai IP pengguna: {}", rows[0]);
+    let forwarded = e.http.post(format!("{}/admin/api/auth/login", e.gw)).header("x-nr-proxy-secret", PROXY_SECRET).header("x-forwarded-for", "198.51.100.4").json(&json!({"email": "dari-proxy@test.local", "password": "x"})).send().await.unwrap();
+    assert_eq!(forwarded.status(), 401);
+    let audit = e.admin_get("/audit?action=auth.login_failed&q=dari-proxy").await;
+    assert_eq!(audit[0]["ip"], "198.51.100.4", "IP dari reverse proxy tepercaya tetap dipakai");
 }
 
 #[tokio::test]

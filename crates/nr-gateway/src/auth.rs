@@ -295,7 +295,7 @@ impl FromRequestParts<AppState> for Session {
         if status != "active" {
             return Err(ApiError::unauthorized());
         }
-        let ip = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| crate::login_guard::client_ip(&state.cfg, &parts.headers, &c.0).to_string());
+        let ip = parts.extensions.get::<ConnectInfo<SocketAddr>>().and_then(|c| crate::login_guard::client_ip(&state.cfg, &parts.headers, &c.0)).map(|ip| ip.to_string());
         Ok(Session { admin: Admin { user_id: data.claims.sub, org_id: org, role: Role::parse(&role), email, ip }, must_change_password: must_change && !data.claims.sso })
     }
 }

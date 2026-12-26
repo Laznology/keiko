@@ -35,7 +35,9 @@ Login pertama memakai `INITIAL_ADMIN_EMAIL` dan `INITIAL_PASSWORD`. Password itu
 - Password minimal 12 karakter, tidak boleh umum, memuat email, atau mengulang 5 password terakhir.
 - Login berhasil, gagal, dan terkunci tercatat di **Audit log** beserta IP.
 - Isi `NR_PROXY_SECRET` dengan nilai yang sama di gateway dan dashboard. Tanpa itu, semua login lewat dashboard terhitung dari satu IP, yaitu IP dashboard.
-- Di belakang HTTPS, set `NR_COOKIE_SECURE=true`. Reverse proxy harus menambahkan `X-Forwarded-For`, dan port 3000 jangan dibuka langsung ke internet karena header itu bisa dipalsukan.
+- Di belakang HTTPS, set `NR_COOKIE_SECURE=true`.
+- Bila dashboard berada di belakang reverse proxy yang menambahkan `X-Forwarded-For` (Caddy, nginx, Traefik), set `NR_TRUST_PROXY=true` di dashboard agar IP pengguna tercatat dan batas per IP berlaku. Dengan itu port 3000 jangan dibuka langsung ke internet, karena browser bisa memalsukan header tersebut.
+- Tanpa `NR_TRUST_PROXY`, dashboard tidak meneruskan `X-Forwarded-For` dari browser. Login lewat dashboard lalu hanya dibatasi per akun, dan audit mencatatnya tanpa IP.
 - `PUBLIC_GATEWAY_URL` adalah alamat gateway yang ditampilkan di halaman **Integrations**.
 
 Bila satu-satunya owner terkunci, buka dari database:
