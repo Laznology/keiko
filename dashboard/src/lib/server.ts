@@ -38,14 +38,16 @@ export function gatewayDown() {
 }
 
 /**
- * CSRF guard for state-changing requests. Browsers always send Origin on them,
- * so a missing or foreign Origin is refused.
+ * CSRF guard for state-changing requests. A foreign Origin is refused. Recent Chromium
+ * leaves Origin off same-origin requests, so without it the browser's own
+ * `Sec-Fetch-Site`, which page scripts can't set, has to say `same-origin`.
  */
 export function sameOrigin(req: NextRequest) {
   const origin = req.headers.get("origin");
+  if (origin === null) return req.headers.get("sec-fetch-site") === "same-origin";
   const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host");
   try {
-    return origin !== null && new URL(origin).host === host;
+    return new URL(origin).host === host;
   } catch {
     return false;
   }

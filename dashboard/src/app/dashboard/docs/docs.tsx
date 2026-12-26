@@ -78,7 +78,10 @@ function Reference({ flavor, base, file }: { flavor: string; base: string; file:
   if (!spec.data) return <Panel><Loading /></Panel>;
   const s = spec.data;
   const server = s.servers[0]?.url ?? base;
-  const ops = Object.entries(s.paths).flatMap(([path, methods]) => Object.entries(methods).map(([method, op]) => ({ path, method, op })));
+  const rank = (op: Operation) => s.tags.findIndex((t) => op.tags?.includes(t.name));
+  const ops = Object.entries(s.paths)
+    .flatMap(([path, methods]) => Object.entries(methods).map(([method, op]) => ({ path, method, op })))
+    .sort((a, b) => rank(a.op) - rank(b.op));
   const download = () => {
     const url = URL.createObjectURL(new Blob([JSON.stringify(s, null, 2)], { type: "application/json" }));
     const a = Object.assign(document.createElement("a"), { href: url, download: `keiko-${flavor}-openapi.json` });
@@ -87,18 +90,18 @@ function Reference({ flavor, base, file }: { flavor: string; base: string; file:
   };
   return (
     <div className="grid gap-6 lg:grid-cols-[13rem_minmax(0,1fr)]">
-      <nav aria-label="Endpoints" className="top-6 hidden content-start gap-4 self-start lg:sticky lg:grid">
+      <nav aria-label="Endpoints" className="top-6 hidden min-w-0 grid-cols-[minmax(0,1fr)] content-start gap-4 self-start lg:sticky lg:grid">
         {s.tags.map((t) => (
           <div key={t.name}>
             <p className="pb-1.5 text-xs text-muted-foreground">{t.name}</p>
-            <ul className="grid gap-0.5">
+            <ul className="grid grid-cols-[minmax(0,1fr)] gap-0.5">
               {ops
                 .filter((o) => o.op.tags?.includes(t.name))
                 .map((o) => (
                   <li key={o.op.operationId}>
-                    <a href={`#${flavor}-${o.op.operationId}`} className="flex items-center gap-2 rounded-md px-2 py-1 text-muted-foreground outline-none hover:bg-accent/60 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50">
+                    <a href={`#${flavor}-${o.op.operationId}`} className="flex min-w-0 items-center gap-2 rounded-md px-2 py-1 text-muted-foreground outline-none hover:bg-accent/60 hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50">
                       <Method method={o.method} />
-                      <span className="truncate">{o.op.summary}</span>
+                      <span className="min-w-0 truncate" title={o.op.summary}>{o.op.summary}</span>
                     </a>
                   </li>
                 ))}

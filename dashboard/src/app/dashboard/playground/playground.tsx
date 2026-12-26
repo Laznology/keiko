@@ -103,7 +103,8 @@ export function Playground() {
   const listId = useId();
   const model = models[mode];
   useEffect(() => {
-    if (!model && suggestions[0]) setModels((m) => ({ ...m, [mode]: suggestions[0] }));
+    const first = suggestions[0];
+    if (!model && first) setModels((m) => (m[mode] ? m : { ...m, [mode]: first }));
   }, [mode, model, suggestions]);
 
   if (!can("member")) {
@@ -119,9 +120,10 @@ export function Playground() {
 
   return (
     <>
-      <PageHeader title="Playground" intro="Send real requests through the gateway with your session. They go through the same routing, fallback and budgets as API traffic, and show up under Requests.">
+      <PageHeader title="Playground" intro="Send real requests through the gateway with your session. They go through the same routing, fallback and budgets as API traffic, and show up under Requests." />
+      <div className="mb-5 overflow-x-auto">
         <Segmented label="What to test" value={mode} options={modes} onChange={setMode} />
-      </PageHeader>
+      </div>
       <div className="mb-5 grid max-w-xl gap-2">
         <Label htmlFor={`${listId}-model`}>Model</Label>
         <Input
@@ -240,7 +242,9 @@ function Chat({ model }: { model: string }) {
   const [raw, setRaw] = useState<{ request: unknown; response: string }>();
   const abort = useRef<AbortController | null>(null);
   const end = useRef<HTMLDivElement>(null);
-  useEffect(() => end.current?.scrollIntoView({ block: "nearest" }), [turns]);
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: "nearest" });
+  }, [turns]);
 
   const send = async () => {
     const text = draft.trim();
@@ -306,7 +310,7 @@ function Chat({ model }: { model: string }) {
 
   return (
     <div className="grid gap-5 lg:grid-cols-[18rem_minmax(0,1fr)]">
-      <Panel className="grid content-start gap-5 p-4">
+      <Panel className="grid content-start gap-5 self-start p-4">
         <Field label="API format" hint="Which compatible endpoint to call. Both reach any provider.">
           {() => (
             <Segmented
@@ -320,7 +324,7 @@ function Chat({ model }: { model: string }) {
             />
           )}
         </Field>
-        <Field label="System prompt">{(id) => <Textarea id={id} rows={5} value={system} onChange={(e) => setSystem(e.target.value)} placeholder="You are a helpful assistant." />}</Field>
+        <Field label="System prompt">{(id) => <Textarea id={id} rows={5} className="min-h-28" value={system} onChange={(e) => setSystem(e.target.value)} placeholder="You are a helpful assistant." />}</Field>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Temperature">{(id) => <Input id={id} type="number" min={0} max={2} step={0.1} value={temperature} onChange={(e) => setTemperature(e.target.value)} placeholder="Default" />}</Field>
           <Field label="Max tokens">{(id) => <Input id={id} type="number" min={1} value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} />}</Field>
@@ -363,7 +367,7 @@ function Chat({ model }: { model: string }) {
           </Label>
           <Textarea
             id="pg-message"
-            rows={3}
+            rows={3} className="min-h-20"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -411,7 +415,7 @@ function pretty(text: string) {
 function TestLayout({ form, children }: { form: ReactNode; children: ReactNode }) {
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,26rem)_minmax(0,1fr)]">
-      <Panel className="p-4">{form}</Panel>
+      <Panel className="self-start p-4">{form}</Panel>
       <div className="grid min-w-0 content-start gap-4">{children}</div>
     </div>
   );
@@ -446,7 +450,7 @@ function ImageTest({ model }: { model: string }) {
             void run("images/generations", { model, prompt, size, n: Number(n) }, (r) => r.json());
           }}
         >
-          <Field label="Prompt">{(id) => <Textarea id={id} rows={6} required value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="A lighthouse at dawn, watercolor" />}</Field>
+          <Field label="Prompt">{(id) => <Textarea id={id} rows={6} className="min-h-32" required value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="A lighthouse at dawn, watercolor" />}</Field>
           <div className="grid grid-cols-2 gap-3">
             <Field label="Size">
               {(id) => (
@@ -520,7 +524,7 @@ function EmbeddingTest({ model }: { model: string }) {
           }}
         >
           <Field label="Texts" hint="One per line. With two or more, their similarity is compared.">
-            {(id) => <Textarea id={id} rows={8} required value={input} onChange={(e) => setInput(e.target.value)} />}
+            {(id) => <Textarea id={id} rows={8} className="min-h-40" required value={input} onChange={(e) => setInput(e.target.value)} />}
           </Field>
           <div>
             <RunButton pending={pending}>Embed</RunButton>
@@ -592,7 +596,7 @@ function SpeechTest({ model }: { model: string }) {
             });
           }}
         >
-          <Field label="Text">{(id) => <Textarea id={id} rows={6} required value={input} onChange={(e) => setInput(e.target.value)} />}</Field>
+          <Field label="Text">{(id) => <Textarea id={id} rows={6} className="min-h-32" required value={input} onChange={(e) => setInput(e.target.value)} />}</Field>
           <div className="grid grid-cols-2 gap-3">
             <Field label="Voice" hint="Names depend on the provider.">
               {(id) => <Input id={id} value={voice} onChange={(e) => setVoice(e.target.value)} />}
@@ -650,7 +654,7 @@ function ModerationTest({ model }: { model: string }) {
             void run("moderations", { model, input }, (r) => r.json());
           }}
         >
-          <Field label="Text to check">{(id) => <Textarea id={id} rows={8} required value={input} onChange={(e) => setInput(e.target.value)} />}</Field>
+          <Field label="Text to check">{(id) => <Textarea id={id} rows={8} className="min-h-40" required value={input} onChange={(e) => setInput(e.target.value)} />}</Field>
           <div>
             <RunButton pending={pending}>Check</RunButton>
           </div>
@@ -711,7 +715,7 @@ function SystemOneTest({ model }: { model: string }) {
         >
           <p className="text-pretty text-muted-foreground">System One models read a situation and answer structured questions, for example to pick a model before generation starts.</p>
           <Field label="State" hint="The situation the model judges.">
-            {(id) => <Textarea id={id} rows={5} required value={state} onChange={(e) => setState(e.target.value)} />}
+            {(id) => <Textarea id={id} rows={5} className="min-h-28" required value={state} onChange={(e) => setState(e.target.value)} />}
           </Field>
           <Field label="Payload">
             {() => (
@@ -727,7 +731,7 @@ function SystemOneTest({ model }: { model: string }) {
             )}
           </Field>
           <Field label={shape === "questions" ? "Questions" : "Fields"} hint={shape === "questions" ? "Each key is a question, each value the answer you expect." : "For extraction models: each key is a field to fill."}>
-            {(id) => <Textarea id={id} rows={7} value={map} onChange={(e) => setMap(e.target.value)} spellCheck={false} className="font-mono text-xs md:text-xs" />}
+            {(id) => <Textarea id={id} rows={7} value={map} onChange={(e) => setMap(e.target.value)} spellCheck={false} className="min-h-36 font-mono text-xs md:text-xs" />}
           </Field>
           <FormError>{parseError}</FormError>
           <div>

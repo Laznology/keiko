@@ -57,7 +57,7 @@ export function Tokens() {
     <>
       <PageHeader title="Token calculator" intro="Counts input tokens for a model and estimates the cost from the gateway's price table. Nothing is sent to a provider." />
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_22rem]">
-        <Panel className="grid content-start gap-5 p-4">
+        <Panel className="grid content-start gap-5 self-start p-4">
           <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
             <div className="grid gap-2">
               <Label htmlFor={`${ids}-model`}>Model</Label>
@@ -81,7 +81,7 @@ export function Tokens() {
           {shape === "text" ? (
             <div className="grid gap-2">
               <Label htmlFor={`${ids}-text`}>Text</Label>
-              <Textarea id={`${ids}-text`} rows={14} value={text} onChange={(e) => setText(e.target.value)} placeholder="Paste a prompt, a document or a conversation." />
+              <Textarea id={`${ids}-text`} rows={14} value={text} className="min-h-72" onChange={(e) => setText(e.target.value)} placeholder="Paste a prompt, a document or a conversation." />
             </div>
           ) : (
             <ol aria-label="Messages" className="grid gap-3">
@@ -102,7 +102,7 @@ export function Tokens() {
                       <X />
                     </Button>
                   </div>
-                  <Textarea aria-label={`Message ${i + 1}`} rows={4} value={m.content} onChange={(e) => setMessages(messages.map((x, j) => (j === i ? { ...x, content: e.target.value } : x)))} />
+                  <Textarea aria-label={`Message ${i + 1}`} rows={4} className="min-h-24" value={m.content} onChange={(e) => setMessages(messages.map((x, j) => (j === i ? { ...x, content: e.target.value } : x)))} />
                 </li>
               ))}
               <li>
