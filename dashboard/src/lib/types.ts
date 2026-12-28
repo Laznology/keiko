@@ -190,6 +190,8 @@ export type Model = {
   kind: string;
   provider: string;
   provider_name: string;
+  /** How the provider signs in: `apikey`, `oauth`, `cookie` or `none`. */
+  auth_type?: string;
   custom: boolean;
   connected: boolean;
   context_window: number | null;

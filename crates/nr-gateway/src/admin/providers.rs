@@ -81,7 +81,7 @@ pub async fn catalog_models(State(s): State<AppState>, _a: Admin, Query(q): Quer
             let price = rt.pricing.lookup(&p.id, &m.id);
             out.push(json!({
                 "id": format!("{prefix}/{}", m.id), "model": m.id, "name": m.name, "kind": m.kind, "provider": p.id,
-                "provider_name": p.name, "custom": m.custom, "connected": connected, "context_window": m.context(), "meta": m.meta,
+                "provider_name": p.name, "auth_type": p.auth_type, "custom": m.custom, "connected": connected, "context_window": m.context(), "meta": m.meta,
                 "disabled": rt.disabled.contains(&(p.id.clone(), m.id.clone())), "provider_enabled": rt.provider_enabled(&p.id), "pricing": price,
             }));
         }
