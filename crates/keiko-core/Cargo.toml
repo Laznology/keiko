@@ -1,0 +1,14 @@
+[package]
+name = "keiko-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Logika inti Keiko: katalog provider, resolusi model, translator format, akuntansi token, harga, aturan fallback"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+tiktoken-rs = "0.12"

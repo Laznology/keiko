@@ -1,16 +1,16 @@
-name: ninerouter-rs
+name: keiko
 
 services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: ninerouter
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ninerouter}
-      POSTGRES_DB: ninerouter
+      POSTGRES_USER: keiko
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-keiko}
+      POSTGRES_DB: keiko
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ninerouter -d ninerouter"]
+      test: ["CMD-SHELL", "pg_isready -U keiko -d keiko"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -20,7 +20,7 @@ services:
     image: ${KEIKO_IMAGE_PREFIX:-ghcr.io/laznology}/keiko-gateway:${KEIKO_VERSION:-latest}
     env_file: .env
     environment:
-      DATABASE_URL: postgres://ninerouter:${POSTGRES_PASSWORD:-ninerouter}@postgres:5432/ninerouter
+      DATABASE_URL: postgres://keiko:${POSTGRES_PASSWORD:-keiko}@postgres:5432/keiko
     ports:
       - "${KEIKO_BIND:-127.0.0.1}:${GATEWAY_PORT:-20128}:20128"
     depends_on:
@@ -38,9 +38,9 @@ services:
     image: ${KEIKO_IMAGE_PREFIX:-ghcr.io/laznology}/keiko-dashboard:${KEIKO_VERSION:-latest}
     environment:
       GATEWAY_URL: http://gateway:20128
-      NR_COOKIE_SECURE: ${NR_COOKIE_SECURE:-false}
-      NR_PROXY_SECRET: ${NR_PROXY_SECRET:-}
-      NR_TRUST_PROXY: ${NR_TRUST_PROXY:-false}
+      KEIKO_COOKIE_SECURE: ${KEIKO_COOKIE_SECURE:-false}
+      KEIKO_PROXY_SECRET: ${KEIKO_PROXY_SECRET:-}
+      KEIKO_TRUST_PROXY: ${KEIKO_TRUST_PROXY:-false}
       PUBLIC_GATEWAY_URL: ${PUBLIC_GATEWAY_URL:-}
     ports:
       - "${KEIKO_BIND:-127.0.0.1}:${DASHBOARD_PORT:-3000}:3000"

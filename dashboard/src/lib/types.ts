@@ -1,4 +1,4 @@
-/** Shapes returned by the gateway admin API (`crates/nr-gateway/src/admin`). */
+/** Shapes returned by the gateway admin API (`crates/keiko-gateway/src/admin`). */
 
 export type Role = "viewer" | "member" | "admin" | "owner";
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nr-core", "crates/nr-gateway"]
+members = ["crates/keiko-core", "crates/keiko-gateway"]
 
 [workspace.package]
 version = "0.1.0"

@@ -21,7 +21,7 @@ async function forward(req: NextRequest) {
       headers: read ? undefined : { "content-type": "application/json" },
     });
     const headers = new Headers({ "content-type": res.headers.get("content-type") ?? "application/json", "cache-control": "no-store" });
-    for (const name of ["retry-after", "x-9r-trace-id", "x-9r-provider", "x-9r-model"]) {
+    for (const name of ["retry-after", "x-keiko-trace-id", "x-keiko-provider", "x-keiko-model"]) {
       const value = res.headers.get(name);
       if (value) headers.set(name, value);
     }

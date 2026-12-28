@@ -45,23 +45,23 @@ cat > .env <<ENV
 KEIKO_VERSION=latest
 POSTGRES_PASSWORD=$(secret)
 JWT_SECRET=$(secret)
-NR_MASTER_KEY=$(secret)
+KEIKO_MASTER_KEY=$(secret)
 API_KEY_SECRET=$(secret)
-NR_PROXY_SECRET=$(secret)
+KEIKO_PROXY_SECRET=$(secret)
 INITIAL_ADMIN_EMAIL=$admin_email
 INITIAL_PASSWORD=$admin_password
 DASHBOARD_URL=$dashboard_url
-NR_CORS_ORIGINS=$dashboard_url
+KEIKO_CORS_ORIGINS=$dashboard_url
 PUBLIC_GATEWAY_URL=$gateway_url
-NR_COOKIE_SECURE=$secure
-NR_TRUST_PROXY=$secure
+KEIKO_COOKIE_SECURE=$secure
+KEIKO_TRUST_PROXY=$secure
 OIDC_REDIRECT_URL=$gateway_url/admin/api/auth/oidc/callback
-NR_LOG_FORMAT=json
+KEIKO_LOG_FORMAT=json
 RUST_LOG=info
 ENV
 
 echo "Created .env. Keep a copy of it with your database backups:"
-echo "NR_MASTER_KEY in it is the only way to read the provider keys Keiko saves."
+echo "KEIKO_MASTER_KEY in it is the only way to read the provider keys Keiko saves."
 echo
 echo "First sign-in: $dashboard_url"
 echo "  Email:    $admin_email"

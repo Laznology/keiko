@@ -56,9 +56,9 @@ async function call(path: string, body: unknown, signal?: AbortSignal) {
 const metaFrom = (res: Response, started: number): Meta => ({
   status: res.status,
   ms: performance.now() - started,
-  provider: res.headers.get("x-9r-provider") ?? undefined,
-  model: res.headers.get("x-9r-model") ?? undefined,
-  trace: res.headers.get("x-9r-trace-id") ?? undefined,
+  provider: res.headers.get("x-keiko-provider") ?? undefined,
+  model: res.headers.get("x-keiko-model") ?? undefined,
+  trace: res.headers.get("x-keiko-trace-id") ?? undefined,
 });
 
 /** Yields each `data:` payload of a server-sent event stream. */

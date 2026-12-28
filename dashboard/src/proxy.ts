@@ -6,7 +6,7 @@ import { NextResponse, type NextRequest } from "next/server";
  */
 export function proxy(req: NextRequest) {
   const { pathname, search } = req.nextUrl;
-  if (pathname.startsWith("/dashboard") && !req.cookies.has("nr_session")) {
+  if (pathname.startsWith("/dashboard") && !req.cookies.has("keiko_session")) {
     const url = new URL("/login", req.url);
     if (pathname !== "/dashboard" || search) url.searchParams.set("next", pathname + search);
     return NextResponse.redirect(url);

@@ -18,13 +18,13 @@ docker compose up -d
 docker compose ps
 ```
 
-`setup.sh` menanyakan alamat dashboard, alamat API untuk klien, dan email admin pertama, lalu membuat `.env` berisi password database, `JWT_SECRET`, `NR_MASTER_KEY`, `API_KEY_SECRET`, `NR_PROXY_SECRET` dan password admin pertama, semuanya acak. Skrip ini tidak pernah menimpa `.env` yang sudah ada. Jalankan tanpa terminal interaktif dengan variabel, misalnya:
+`setup.sh` menanyakan alamat dashboard, alamat API untuk klien, dan email admin pertama, lalu membuat `.env` berisi password database, `JWT_SECRET`, `KEIKO_MASTER_KEY`, `API_KEY_SECRET`, `KEIKO_PROXY_SECRET` dan password admin pertama, semuanya acak. Skrip ini tidak pernah menimpa `.env` yang sudah ada. Jalankan tanpa terminal interaktif dengan variabel, misalnya:
 
 ```bash
 DASHBOARD_URL=https://keiko.example.com PUBLIC_GATEWAY_URL=https://api.keiko.example.com INITIAL_ADMIN_EMAIL=you@example.com sh setup.sh
 ```
 
-Kalau alamat dashboard diawali `https://`, `NR_COOKIE_SECURE` dan `NR_TRUST_PROXY` otomatis `true`.
+Kalau alamat dashboard diawali `https://`, `KEIKO_COOKIE_SECURE` dan `KEIKO_TRUST_PROXY` otomatis `true`.
 
 Semua service siap ketika `docker compose ps` menunjukkan `healthy`. Port gateway (20128) dan dashboard (3000) hanya dibuka di `127.0.0.1`, jadi dari luar server keduanya hanya bisa dicapai lewat reverse proxy.
 
@@ -55,13 +55,13 @@ Isi `.env` yang harus sesuai dengan domain:
 | Variabel | Nilai |
 |---|---|
 | `DASHBOARD_URL` | `https://keiko.example.com` |
-| `NR_CORS_ORIGINS` | `https://keiko.example.com` |
+| `KEIKO_CORS_ORIGINS` | `https://keiko.example.com` |
 | `PUBLIC_GATEWAY_URL` | `https://api.keiko.example.com` (ditampilkan di API docs dan Playground) |
 | `OIDC_REDIRECT_URL` | `https://api.keiko.example.com/admin/api/auth/oidc/callback` (hanya bila memakai SSO) |
-| `NR_COOKIE_SECURE` | `true`, karena cookie sesi hanya dikirim lewat HTTPS |
-| `NR_TRUST_PROXY` | `true`, supaya IP asli dari Caddy dipakai untuk batas login dan audit |
+| `KEIKO_COOKIE_SECURE` | `true`, karena cookie sesi hanya dikirim lewat HTTPS |
+| `KEIKO_TRUST_PROXY` | `true`, supaya IP asli dari Caddy dipakai untuk batas login dan audit |
 
-`NR_TRUST_PROXY=true` hanya aman kalau dashboard tidak bisa diakses langsung tanpa Caddy, seperti di compose ini. Kalau Caddy berjalan di container lain atau server lain, isi `KEIKO_BIND` dengan alamat yang bisa dicapai Caddy (misalnya IP jaringan privat) dan tutup port 3000 dan 20128 dari internet dengan firewall.
+`KEIKO_TRUST_PROXY=true` hanya aman kalau dashboard tidak bisa diakses langsung tanpa Caddy, seperti di compose ini. Kalau Caddy berjalan di container lain atau server lain, isi `KEIKO_BIND` dengan alamat yang bisa dicapai Caddy (misalnya IP jaringan privat) dan tutup port 3000 dan 20128 dari internet dengan firewall.
 
 Setelah mengubah `.env`, terapkan dengan `docker compose up -d`.
 
@@ -103,26 +103,26 @@ Isi `KEIKO_VERSION` dengan versi sebelumnya, misalnya `sha-` dari commit lama, l
 Backup database:
 
 ```bash
-docker compose exec -T postgres pg_dump -U ninerouter -Fc ninerouter > keiko-$(date +%F).dump
+docker compose exec -T postgres pg_dump -U keiko -Fc keiko > keiko-$(date +%F).dump
 ```
 
-Simpan file `.env` bersama setiap backup. `NR_MASTER_KEY` di dalamnya satu-satunya kunci untuk membaca API key, login provider dan kredensial MCP yang tersimpan. Database tanpa `.env` yang cocok tetap bisa dipulihkan, tapi semua akun provider harus dihubungkan ulang.
+Simpan file `.env` bersama setiap backup. `KEIKO_MASTER_KEY` di dalamnya satu-satunya kunci untuk membaca API key, login provider dan kredensial MCP yang tersimpan. Database tanpa `.env` yang cocok tetap bisa dipulihkan, tapi semua akun provider harus dihubungkan ulang.
 
 Restore ke instalasi yang memakai `.env` yang sama:
 
 ```bash
 docker compose stop gateway dashboard
-docker compose exec -T postgres pg_restore -U ninerouter -d ninerouter --clean --if-exists < keiko-2026-12-28.dump
+docker compose exec -T postgres pg_restore -U keiko -d keiko --clean --if-exists < keiko-2026-12-28.dump
 docker compose up -d
 ```
 
 ## 9. Masalah umum
 
 - **`env file .env not found`:** `.env` belum ada di akar repo. Jalankan `sh setup.sh`.
-- **Login berhasil tapi langsung kembali ke halaman login:** `NR_COOKIE_SECURE=true` sementara dashboard dibuka lewat `http://`. Pakai HTTPS, atau isi `false` untuk percobaan lokal.
+- **Login berhasil tapi langsung kembali ke halaman login:** `KEIKO_COOKIE_SECURE=true` sementara dashboard dibuka lewat `http://`. Pakai HTTPS, atau isi `false` untuk percobaan lokal.
 - **Dashboard tidak bisa menghubungi gateway:** lihat `docker compose logs gateway`. Penyebab tersering: database belum siap atau `.env` diubah tanpa `docker compose up -d`.
-- **Akun provider tidak bisa dipakai setelah pindah server:** `NR_MASTER_KEY` berbeda dari server lama. Pakai `.env` lama.
-- **Terkunci setelah salah password berkali-kali:** `docker compose exec postgres psql -U ninerouter -d ninerouter -c "DELETE FROM login_throttle"`.
+- **Akun provider tidak bisa dipakai setelah pindah server:** `KEIKO_MASTER_KEY` berbeda dari server lama. Pakai `.env` lama.
+- **Terkunci setelah salah password berkali-kali:** `docker compose exec postgres psql -U keiko -d keiko -c "DELETE FROM login_throttle"`.
 
 ## 10. Build dari source
 
@@ -132,7 +132,25 @@ docker compose up -d
 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
-Instalasi lama yang dulu memakai `docker compose up -d --build` dari akar repo tetap memakai database dan volume yang sama, karena nama proyek (`ninerouter-rs`), user dan database (`ninerouter`) tidak berubah. `.env` lama tanpa `POSTGRES_PASSWORD` tetap memakai password lama `ninerouter`. Untuk pindah ke image siap pakai cukup `docker compose pull` lalu `docker compose up -d`.
+## 10a. Pindah dari nama lama (`ninerouter`, `NR_*`)
+
+Sejak Keiko memakai namanya sendiri, nama proyek compose, user dan database menjadi `keiko`, dan variabel `NR_*` menjadi `KEIKO_*` (`NR_BIND` menjadi `KEIKO_LISTEN`). Instalasi lama memakai proyek `ninerouter-rs` dan database `ninerouter`, jadi `docker compose up` dengan file baru akan membuat database baru yang kosong. Gateway menolak start selama `.env` masih berisi nama `NR_*`, supaya tidak berjalan dengan kunci default dan tidak bisa membaca akun provider yang tersimpan.
+
+Pindahkan datanya sekali:
+
+```bash
+cd keiko
+git pull
+docker compose -p ninerouter-rs exec -T postgres pg_dump -U ninerouter -Fc ninerouter > keiko-pindah.dump
+docker compose -p ninerouter-rs down
+sed -i -e 's/^NR_BIND=/KEIKO_LISTEN=/' -e 's/^NR_/KEIKO_/' -e 's#^DATABASE_URL=.*#DATABASE_URL=postgres://keiko:keiko@postgres:5432/keiko#' .env
+docker compose pull
+docker compose up -d postgres
+docker compose exec -T postgres pg_restore -U keiko -d keiko --no-owner --no-acl < keiko-pindah.dump
+docker compose up -d
+```
+
+Nilai `KEIKO_MASTER_KEY` harus tetap sama dengan `NR_MASTER_KEY` lama; perintah `sed` di atas hanya mengganti namanya. Setelah semua akun dan request lama terlihat di dashboard, volume lama boleh dihapus dengan `docker volume rm ninerouter-rs_pgdata`. Semua orang perlu login ulang karena nama cookie sesi ikut berganti.
 
 ## 11. Cara image dibuat
 
