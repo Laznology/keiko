@@ -114,7 +114,7 @@ export function Quota() {
     <>
       <PageHeader
         title="Account limits"
-        intro="How much of each ChatGPT and Claude plan is used, and which accounts are paused after an error. Limits are read at most every five minutes; other providers don't report theirs, so only pauses show for them."
+        intro="How much of each ChatGPT and Claude plan is used, and which accounts are paused after an error. Limits are read at most every five minutes; Keiko doesn't read other providers' limits yet, so only pauses show for them."
       />
       {list.error ? (
         <LoadError error={list.error} retry={list.refetch} />

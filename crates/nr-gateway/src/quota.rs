@@ -50,7 +50,7 @@ pub struct Reading {
 #[derive(Serialize, Clone, Debug)]
 pub struct Quota {
     /// `ok`, `stale` (an older reading, the newest failed), `unavailable` (no reading yet)
-    /// or `unsupported` (this kind of account reports no limits).
+    /// or `unsupported` (Keiko does not read limits for this kind of account).
     pub status: &'static str,
     pub reading: Option<Reading>,
     pub read_at: Option<DateTime<Utc>>,
