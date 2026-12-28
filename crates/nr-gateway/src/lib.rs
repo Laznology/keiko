@@ -15,6 +15,7 @@ pub mod logs;
 pub mod mcp;
 pub mod openapi;
 pub mod pipeline;
+pub mod quota;
 pub mod ratelimit;
 pub mod routes_v1;
 pub mod state;

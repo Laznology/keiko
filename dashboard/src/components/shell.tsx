@@ -1,7 +1,7 @@
 "use client";
 
 import { cn } from "cn";
-import { Blocks, BookOpen, Boxes, Calculator, ChartNoAxesGantt, ChevronsUpDown, FlaskConical, KeyRound, List, LogOut, Menu, Moon, Plug, Route, ScrollText, Settings2, Sun, TerminalSquare, TriangleAlert, Users, WalletCards } from "lucide-react";
+import { Blocks, BookOpen, Boxes, Calculator, ChartNoAxesGantt, ChevronsUpDown, FlaskConical, Gauge, KeyRound, List, LogOut, Menu, Moon, Plug, Route, ScrollText, Settings2, Sun, TerminalSquare, TriangleAlert, Users, WalletCards } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
@@ -22,6 +22,7 @@ const groups: { label: string; items: Item[] }[] = [
     items: [
       { href: "/dashboard", label: "Overview", icon: ChartNoAxesGantt },
       { href: "/dashboard/requests", label: "Requests", icon: List },
+      { href: "/dashboard/quota", label: "Account limits", icon: Gauge },
       { href: "/dashboard/audit", label: "Audit log", icon: ScrollText, min: "admin" },
     ],
   },

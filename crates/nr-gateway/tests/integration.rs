@@ -20,6 +20,8 @@ use nr_gateway::config::Config;
 #[derive(Clone, Default)]
 struct Mock {
     bodies: Arc<Mutex<Vec<(String, Value)>>>,
+    /// HTTP status the usage endpoints answer with; 0 means a normal answer.
+    usage_status: Arc<Mutex<u16>>,
 }
 
 fn bearer(h: &HeaderMap) -> String {
@@ -125,6 +127,31 @@ async fn mock_openai_token(State(m): State<Mock>, Form(f): Form<HashMap<String, 
     Json(json!({"access_token": format!("access-{n}"), "refresh_token": format!("refresh-{n}"), "id_token": id_token, "expires_in": expires})).into_response()
 }
 
+/// ChatGPT's usage endpoint, made up: two windows with their lengths and a code review limit.
+async fn mock_chatgpt_usage(State(m): State<Mock>, h: HeaderMap) -> Response {
+    m.bodies.lock().unwrap().push(("usage:chatgpt".into(), json!({"token": bearer(&h), "account": h.get("chatgpt-account-id").and_then(|v| v.to_str().ok())})));
+    let status = *m.usage_status.lock().unwrap();
+    if status != 0 {
+        return (StatusCode::from_u16(status).unwrap(), Json(json!({"error": "made-up failure"}))).into_response();
+    }
+    Json(json!({
+        "plan_type": "plus",
+        "rate_limit": {"limit_reached": false, "primary_window": {"used_percent": 42, "limit_window_seconds": 18000, "reset_after_seconds": 3600}, "secondary_window": {"used_percent": 12, "limit_window_seconds": 604800, "reset_after_seconds": 400000}},
+        "code_review_rate_limit": {"primary_window": {"used_percent": 3, "limit_window_seconds": 604800, "reset_after_seconds": 500000}},
+        "rate_limit_reset_credits": {"available_count": 1}
+    })).into_response()
+}
+
+/// Claude's OAuth usage endpoint, made up.
+async fn mock_claude_usage(State(m): State<Mock>, h: HeaderMap) -> Response {
+    m.bodies.lock().unwrap().push(("usage:claude".into(), json!({"token": bearer(&h), "beta": h.get("anthropic-beta").and_then(|v| v.to_str().ok())})));
+    let status = *m.usage_status.lock().unwrap();
+    if status != 0 {
+        return (StatusCode::from_u16(status).unwrap(), Json(json!({"error": "made-up failure"}))).into_response();
+    }
+    Json(json!({"five_hour": {"utilization": 64.0, "resets_at": "2030-01-01T05:00:00Z"}, "seven_day": {"utilization": 21.0, "resets_at": "2030-01-05T00:00:00Z"}, "seven_day_opus": {"utilization": 80.0, "resets_at": "2030-01-05T00:00:00Z"}})).into_response()
+}
+
 /// Backend Codex tiruan: menolak body di luar kontrak dan selalu menjawab SSE.
 async fn mock_codex(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) -> Response {
     m.bodies.lock().unwrap().push((bearer(&h), b.clone()));
@@ -175,6 +202,8 @@ async fn spawn_mock() -> (String, Mock) {
         .route("/oauth/token", post(mock_openai_token))
         .route("/anthropic/oauth/token", post(mock_anthropic_token))
         .route("/codex/responses", post(mock_codex))
+        .route("/wham/usage", axum::routing::get(mock_chatgpt_usage))
+        .route("/anthropic/api/oauth/usage", axum::routing::get(mock_claude_usage))
         .route("/v1/systemone", post(mock_systemone))
         .with_state(m.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -701,6 +730,28 @@ async fn chatgpt_sign_in_then_chat_through_codex() {
     let text = e.chat(&k, "cx/gpt-5.6-sol", true).await.text().await.unwrap();
     assert!(text.contains("Halo dari Codex") && text.contains("[DONE]"), "{text}");
 
+    let ask = |model: &str, effort: &str| {
+        let (http, url, k) = (e.http.clone(), format!("{}/v1/chat/completions", e.gw), k.clone());
+        let body = json!({"model": model, "reasoning_effort": effort, "messages": [{"role": "user", "content": "x"}]});
+        async move { http.post(url).bearer_auth(k).json(&body).send().await.unwrap() }
+    };
+    let sent_effort = |slug: &str| e.mock_state.bodies.lock().unwrap().iter().rev().find(|b| b.1["model"] == slug).map(|b| b.1["reasoning"]["effort"].clone()).unwrap();
+    let r = ask("cx/gpt-6-astra", "max").await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-9r-reasoning-effort"], "max", "daftar model Codex mencantumkan max untuk gpt-6-astra");
+    assert_eq!(sent_effort("gpt-6-astra"), "max");
+    let r = ask("cx/gpt-6.3-astra", "none").await;
+    assert_eq!(r.headers()["x-9r-reasoning-effort"], "low", "header melaporkan level yang benar-benar dikirim ke Codex");
+    assert_eq!(sent_effort("gpt-6.3-astra"), "low");
+    let list: Value = e.http.get(format!("{}/v1/models", e.gw)).bearer_auth(&k).send().await.unwrap().json().await.unwrap();
+    let card = |id: &str| list["data"].as_array().unwrap().iter().find(|m| m["id"] == id).cloned().unwrap();
+    assert_eq!(card("cx/gpt-6-astra")["context_window"], 272_000, "context paket ChatGPT, bukan angka API");
+    assert_eq!(card("cx/gpt-6-astra[1m]")["context_window"], 872_000);
+    assert_eq!(card("cx/gpt-6.2-sol")["context_window"], 500_000);
+    assert_eq!(card("cx/gpt-6.3-astra")["input_modalities"], json!(["text", "image", "audio"]));
+    let levels = card("cx/gpt-6.3-astra")["reasoning"]["levels"].clone();
+    assert_eq!(levels, json!(["low", "medium", "high", "xhigh", "max"]), "tanpa ultra dan persistent, yang hanya mode di klien Codex");
+
     let again: Value = e.chatgpt("ac_ok", json!({"connection_id": id})).await.json().await.unwrap();
     assert_eq!(again["id"], id);
     assert_eq!(e.admin_get("/connections").await.as_array().unwrap().len(), 1, "login ulang tidak menambah akun");
@@ -872,6 +923,90 @@ async fn disabled_provider_is_hidden_and_refused_everywhere() {
     assert_eq!(e.chat(&k, "mockmati/gpt-test", false).await.status(), 200);
 }
 
+/// Provider tanpa akun mati sampai akun pertamanya ditambahkan; pilihan admin, termasuk
+/// mematikan provider yang punya akun, tetap berlaku setelah itu.
+#[tokio::test]
+async fn providers_without_an_account_start_off() {
+    let e = setup().await;
+    e.node("baru", "openai").await;
+    e.node("dimatikan", "openai").await;
+    let state = |cat: &Value, id: &str| cat["providers"].as_array().unwrap().iter().find(|p| p["id"] == id).map(|p| (p["enabled"].as_bool().unwrap(), p["state_set"].as_bool().unwrap())).unwrap();
+    let cat = e.admin_get("/catalog/providers").await;
+    assert_eq!(state(&cat, "baru"), (false, false), "tanpa akun: mati, belum dipilih admin");
+    assert_eq!(state(&cat, "openai"), (false, false));
+    assert_eq!(state(&cat, "llm7").0, cat["providers"].as_array().unwrap().iter().find(|p| p["id"] == "llm7").map(|p| p["auth_type"] == "none").unwrap(), "provider tanpa kunci nyala sendiri");
+
+    assert_eq!(e.put(&e.admin, "/catalog/providers/dimatikan/state", json!({"enabled": false})).await.status(), 200);
+    e.conn("baru", "k1", 1).await;
+    e.conn("dimatikan", "k2", 1).await;
+    let cat = e.admin_get("/catalog/providers").await;
+    assert_eq!(state(&cat, "baru"), (true, false), "akun pertama menyalakan provider");
+    assert_eq!(state(&cat, "dimatikan"), (false, true), "pilihan admin tetap berlaku setelah akun ditambahkan");
+
+    e.admin_post("/custom-models", json!({"provider_id": "baru", "model_id": "gpt-test"})).await;
+    e.admin_post("/custom-models", json!({"provider_id": "dimatikan", "model_id": "gpt-test"})).await;
+    let k = e.key(json!({})).await;
+    let ids = e.model_ids(&k).await;
+    assert!(ids.contains(&"baru/gpt-test".to_string()) && !ids.iter().any(|m| m.starts_with("dimatikan/")), "{ids:?}");
+    assert_eq!(e.chat(&k, "dimatikan/gpt-test", false).await.status(), 403);
+
+    assert_eq!(e.put(&e.admin, "/catalog/providers/openai/state", json!({"enabled": true})).await.status(), 200);
+    assert_eq!(state(&e.admin_get("/catalog/providers").await, "openai"), (true, true), "admin boleh menyalakan provider tanpa akun");
+}
+
+/// `/v1/models` membawa context, modalitas dan level reasoning dari metadata, dan level
+/// yang diminta klien disesuaikan dengan yang didukung model di format provider.
+#[tokio::test]
+async fn model_metadata_and_reasoning_levels_follow_the_model() {
+    let e = setup().await;
+    e.node("oa", "openai").await;
+    e.node("an", "claude").await;
+    e.conn("oa", "k-oa", 1).await;
+    e.conn("an", "k-an", 1).await;
+    for (p, m) in [("oa", "gpt-6.3-astra"), ("oa", "gpt-6-luna"), ("an", "claude-opus-4-7"), ("oa", "model-buatan-sendiri")] {
+        e.admin_post("/custom-models", json!({"provider_id": p, "model_id": m})).await;
+    }
+    let k = e.key(json!({})).await;
+    let list: Value = e.http.get(format!("{}/v1/models", e.gw)).bearer_auth(&k).send().await.unwrap().json().await.unwrap();
+    let card = |id: &str| list["data"].as_array().unwrap().iter().find(|m| m["id"] == id).cloned().unwrap();
+    let astra = card("oa/gpt-6.3-astra");
+    assert!(astra["context_window"].as_i64().unwrap() > 100_000, "{astra}");
+    assert!(astra["input_modalities"].as_array().unwrap().contains(&json!("image")));
+    assert_eq!(astra["reasoning"]["supported"], true);
+    assert!(!astra["reasoning"]["levels"].as_array().unwrap().contains(&json!("none")));
+    assert_eq!(card("oa/gpt-6-luna")["reasoning"]["can_disable"], true);
+    let own = card("oa/model-buatan-sendiri");
+    assert!(own.get("context_window").is_none() && own.get("reasoning").is_none(), "tanpa data tetap kosong: {own}");
+
+    let ask = |model: &str, effort: &str| {
+        let (http, url, k) = (e.http.clone(), format!("{}/v1/chat/completions", e.gw), k.clone());
+        let body = json!({"model": model, "reasoning_effort": effort, "messages": [{"role": "user", "content": "x"}]});
+        async move { http.post(url).bearer_auth(k).json(&body).send().await.unwrap() }
+    };
+    let last = |key: &str| e.mock_state.bodies.lock().unwrap().iter().rev().find(|b| b.0 == key).map(|b| b.1.clone()).unwrap();
+
+    let r = ask("oa/gpt-6.3-astra", "none").await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-9r-reasoning-effort"], "low", "model yang tak bisa mati memakai level terendahnya");
+    assert_eq!(last("k-oa")["reasoning_effort"], "low");
+    let r = ask("oa/gpt-6-luna", "none").await;
+    assert_eq!(r.headers()["x-9r-reasoning-effort"], "none");
+    assert_eq!(last("k-oa")["reasoning_effort"], "none");
+
+    let r = ask("an/claude-opus-4-7", "minimal").await;
+    assert_eq!(r.status(), 200);
+    let sent = last("k-an");
+    assert_eq!(sent["output_config"]["effort"], "low", "{sent}");
+    assert_eq!(sent["thinking"]["type"], "adaptive");
+
+    let r = e.http.post(format!("{}/v1/messages", e.gw)).bearer_auth(&k).json(&json!({"model": "oa/gpt-6.3-astra", "max_tokens": 64, "output_config": {"effort": "max"}, "messages": [{"role": "user", "content": "x"}]})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(last("k-oa")["reasoning_effort"], "max", "effort Anthropic sampai ke provider OpenAI");
+
+    let r = ask("oa/model-buatan-sendiri", "high").await;
+    assert_eq!(r.headers()["x-9r-reasoning-effort"], "high", "model tanpa data meneruskan level apa adanya");
+}
+
 #[tokio::test]
 async fn playground_uses_the_session_budgets_and_logs() {
     let e = setup().await;
@@ -1022,4 +1157,240 @@ async fn claude_parallel_requests_refresh_a_rotating_token_once() {
     let calls = |name: &str| e.mock_state.bodies.lock().unwrap().iter().filter(|b| b.0 == name).count();
     assert_eq!(calls("claude-token:refresh_token"), 1);
     assert_eq!(calls("sk-ant-oat01-access-2"), 8, "semua request memakai token baru");
+}
+
+/// A file shaped like 9router's Download Backup, with made-up credentials only.
+fn ninerouter_backup(mock: &str) -> Value {
+    json!({
+        "settings": {"password": "should-not-matter"},
+        "apiKeys": [{"id": "k1", "key": "sk-9router-client-key"}],
+        "combos": [{"id": "x", "name": "combo", "models": []}],
+        "providerNodes": [
+            {"id": "openai-compatible-chat-n1", "type": "openai-compatible", "name": "Lab node", "prefix": "labnode", "apiType": "chat", "baseUrl": format!("{mock}/v1")},
+            {"id": "openai-compatible-chat-n2", "type": "openai-compatible", "name": "Bad node", "prefix": "badnode", "apiType": "chat", "baseUrl": "file:///etc/passwd"}
+        ],
+        "proxyPools": [{"id": "relay", "type": "vercel", "proxyUrl": "https://relay.example", "isActive": true}],
+        "customModels": [{"providerAlias": "labnode", "id": "gpt-test", "type": "llm", "name": "Lab model"}],
+        "providerConnections": [
+            {"id": "a1", "provider": "openai", "authType": "apikey", "name": "Work OpenAI", "priority": 2, "isActive": true, "apiKey": "sk-import-fake-1"},
+            {"id": "a2", "provider": "openai", "authType": "apikey", "name": "Same key again", "isActive": true, "apiKey": "sk-import-fake-1"},
+            {"id": "a3", "provider": "anthropic", "authType": "apikey", "name": "Off in 9router", "isActive": false, "apiKey": "sk-ant-import-fake"},
+            {"id": "a4", "provider": "codex", "authType": "oauth", "email": "me@example.test", "isActive": true, "accessToken": "access-import-fake", "refreshToken": "refresh-import-fake", "expiresAt": "2030-01-01T00:00:00.000Z", "providerSpecificData": {"chatgptAccountId": "acct-import-1"}},
+            {"id": "a5", "provider": "openai-compatible-chat-n1", "authType": "apikey", "name": "Lab key", "isActive": true, "apiKey": "lab-import-key"},
+            {"id": "a6", "provider": "no-such-provider", "authType": "apikey", "name": "Unknown", "apiKey": "x-import-1"},
+            {"id": "a7", "provider": "grok-web", "authType": "cookie", "name": "Cookie account", "cookie": "cookie-import-fake"},
+            {"id": "a8", "provider": "github", "authType": "oauth", "name": "Copilot", "accessToken": "gh-import-fake", "refreshToken": "gh-refresh-fake"},
+            {"id": "a9", "provider": "openai", "authType": "apikey", "name": "No key"},
+            {"id": "a10", "provider": "groq", "authType": "apikey", "name": "Behind relay", "apiKey": "groq-import-fake", "providerSpecificData": {"proxyPoolId": "relay"}},
+            {"id": "a11", "provider": "openai-compatible-chat-n2", "authType": "apikey", "name": "Bad node key", "apiKey": "bad-node-key"},
+            {"id": "a12", "provider": "deepseek", "authType": "apikey", "name": "Already here", "apiKey": "ds-existing-key"},
+            "not an object"
+        ]
+    })
+}
+
+#[tokio::test]
+async fn ninerouter_backup_imports_accounts_without_leaking_secrets() {
+    let e = setup().await;
+    let secrets = ["sk-import-fake-1", "sk-ant-import-fake", "access-import-fake", "refresh-import-fake", "lab-import-key", "cookie-import-fake", "gh-import-fake", "groq-import-fake", "bad-node-key", "ds-existing-key", "sk-9router-client-key"];
+    e.admin_post("/connections", json!({"provider_id": "deepseek", "name": "My DeepSeek", "api_key": "ds-existing-key"})).await;
+    assert_eq!(e.put(&e.admin, "/catalog/providers/anthropic/state", json!({"enabled": false})).await.status(), 200);
+    let backup = ninerouter_backup(&e.mock);
+    let url = |p: &str| format!("{}/admin/api/import/9router{p}", e.gw);
+
+    let r = e.http.post(url("/preview")).bearer_auth(&e.admin).json(&backup).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    for s in secrets {
+        assert!(!text.contains(s), "the preview shows {s}");
+    }
+    let preview: Value = serde_json::from_str(&text).unwrap();
+    let status = |name: &str| preview["items"].as_array().unwrap().iter().find(|i| i["name"] == name).map(|i| i["status"].as_str().unwrap().to_string()).unwrap_or_default();
+    assert_eq!(status("Work OpenAI"), "ready");
+    assert_eq!(status("Same key again"), "repeated");
+    assert_eq!(status("Off in 9router"), "ready");
+    assert_eq!(status("me@example.test"), "ready");
+    assert_eq!(status("Lab key"), "ready");
+    for name in ["Unknown", "Cookie account", "Copilot", "No key", "Behind relay", "Bad node key"] {
+        assert_eq!(status(name), "unsupported", "{name}");
+    }
+    assert_eq!(status("Already here"), "in_keiko");
+    assert_eq!(preview["counts"], json!({"ready": 4, "already_imported": 0, "in_keiko": 1, "repeated": 1, "unsupported": 7}));
+    assert_eq!(preview["rotating_sign_ins"], true);
+
+    let keys: Vec<Value> = preview["items"].as_array().unwrap().iter().map(|i| i["key"].clone()).collect();
+    let r = e.http.post(url("")).bearer_auth(&e.admin).json(&json!({"file": backup, "keys": keys})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    for s in secrets {
+        assert!(!text.contains(s), "the import result shows {s}");
+    }
+    let done: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(done["imported"], 4);
+    assert_eq!(done["custom_providers"], json!(["labnode"]));
+
+    let conns = e.admin_get("/connections").await;
+    let by = |name: &str| conns.as_array().unwrap().iter().find(|c| c["name"] == name).cloned().unwrap_or(Value::Null);
+    assert_eq!(by("Work OpenAI")["priority"], 2);
+    assert_eq!(by("Off in 9router")["is_active"], false);
+    let codex = by("me@example.test");
+    assert_eq!(codex["auth_type"], "oauth");
+    assert_eq!(codex["extra_headers"]["chatgpt-account-id"], "acct-import-1");
+    assert!(codex["oauth_token_url"].as_str().unwrap().starts_with(&e.mock), "token URL comes from Keiko's own setting");
+    assert_eq!(conns.as_array().unwrap().len(), 5);
+    let providers = e.admin_get("/catalog/providers").await;
+    let anthropic = providers["providers"].as_array().unwrap().iter().find(|p| p["id"] == "anthropic").unwrap();
+    assert_eq!(anthropic["enabled"], false, "a provider the admin turned off stays off");
+
+    let k = e.key(json!({})).await;
+    assert_eq!(e.chat(&k, "labnode/gpt-test", false).await.status(), 200);
+    assert!(e.mock_state.bodies.lock().unwrap().iter().any(|(key, b)| key == "lab-import-key" && b["model"] == "gpt-test"));
+
+    let again: Value = e.http.post(url("/preview")).bearer_auth(&e.admin).json(&backup).send().await.unwrap().json().await.unwrap();
+    assert_eq!(again["counts"]["ready"], 0);
+    assert_eq!(again["counts"]["already_imported"], 4);
+    let r: Value = e.http.post(url("")).bearer_auth(&e.admin).json(&json!({"file": backup, "keys": keys})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["imported"], 0);
+    assert_eq!(e.admin_get("/connections").await.as_array().unwrap().len(), 5, "importing again adds no copies");
+
+    let audit = e.admin_get("/audit?limit=200").await.to_string();
+    assert!(audit.contains("connection.import"));
+    for s in secrets {
+        assert!(!audit.contains(s), "the audit log shows {s}");
+    }
+
+    for (body, want) in [("{not json", "valid JSON"), ("[]", "9router backup"), ("{\"providerConnections\": \"sk-import-fake-1\"}", "9router backup")] {
+        let r = e.http.post(url("/preview")).bearer_auth(&e.admin).header("content-type", "application/json").body(body).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        let t = r.text().await.unwrap();
+        assert!(t.contains(want) && !t.contains("sk-import-fake-1"), "{t}");
+    }
+    let big = vec![b' '; 9 * 1024 * 1024];
+    let r = e.http.post(url("/preview")).bearer_auth(&e.admin).body(big).send().await.unwrap();
+    assert_eq!(r.status(), 413);
+    let (_, member) = e.user("member@test.local", "member").await;
+    let r = e.http.post(url("/preview")).bearer_auth(&member).json(&backup).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+}
+
+/// An unsigned token shaped like a ChatGPT access token, for a made-up workspace member.
+fn fake_chatgpt_token(workspace: &str, user: &str) -> String {
+    use base64::Engine;
+    let claims = json!({"https://api.openai.com/auth": {"chatgpt_account_id": workspace, "chatgpt_user_id": user}});
+    format!("e30.{}.sig", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string()))
+}
+
+#[tokio::test]
+async fn ninerouter_import_tells_workspace_members_apart_and_maps_regions() {
+    let e = setup().await;
+    let member = |id: &str, email: &str, user: &str| {
+        json!({"id": id, "provider": "codex", "authType": "oauth", "email": email, "accessToken": fake_chatgpt_token("team-1", user), "refreshToken": format!("refresh-{user}"), "expiresAt": "2030-01-01T00:00:00Z", "providerSpecificData": {"chatgptAccountId": "team-1"}})
+    };
+    let env = &e;
+    let preview = |file: Value| async move {
+        let v: Value = env.http.post(format!("{}/admin/api/import/9router/preview", env.gw)).bearer_auth(&env.admin).json(&file).send().await.unwrap().json().await.unwrap();
+        v
+    };
+    let status = |v: &Value, name: &str| v["items"].as_array().unwrap().iter().find(|i| i["name"] == name).map(|i| i["status"].as_str().unwrap().to_string()).unwrap_or_default();
+
+    let first = json!({"providerConnections": [member("m1", "ana@team.test", "user-ana")]});
+    let r = e.admin_post("/import/9router", json!({"file": first, "keys": ["c0"]})).await;
+    assert_eq!(r["imported"], 1);
+
+    let later = json!({"providerConnections": [
+        member("m2", "budi@team.test", "user-budi"),
+        member("m3", "ana@team.test", "user-ana"),
+    ]});
+    let v = preview(later.clone()).await;
+    assert_eq!(status(&v, "budi@team.test"), "ready", "another member of the same workspace is a different account");
+    assert_eq!(status(&v, "ana@team.test"), "in_keiko", "the same person signed in again is the same account");
+
+    let regions = json!({"providerConnections": [
+        {"id": "x1", "provider": "xiaomi-tokenplan", "authType": "apikey", "name": "Xiaomi China", "apiKey": "xm-fake-1", "providerSpecificData": {"region": "cn"}},
+        {"id": "x2", "provider": "xiaomi-tokenplan", "authType": "apikey", "name": "Xiaomi Mars", "apiKey": "xm-fake-2", "providerSpecificData": {"region": "mars"}},
+        {"id": "x3", "provider": "openai", "authType": "apikey", "name": "OpenAI with region", "apiKey": "oa-fake-3", "providerSpecificData": {"region": "eu"}},
+        {"id": "x4", "provider": "groq", "authType": "apikey", "name": "Groq with project", "apiKey": "gq-fake-4", "providerSpecificData": {"projectId": "p-1"}},
+    ]});
+    let v = preview(regions.clone()).await;
+    assert_eq!(status(&v, "Xiaomi China"), "ready");
+    for name in ["Xiaomi Mars", "OpenAI with region", "Groq with project"] {
+        assert_eq!(status(&v, name), "unsupported", "{name}");
+    }
+    let reason = v["items"].as_array().unwrap().iter().find(|i| i["name"] == "Groq with project").unwrap()["reason"].as_str().unwrap().to_string();
+    assert!(reason.contains("project ID"), "{reason}");
+    e.admin_post("/import/9router", json!({"file": regions, "keys": ["c0"]})).await;
+    let conns = e.admin_get("/connections").await;
+    let xiaomi = conns.as_array().unwrap().iter().find(|c| c["name"] == "Xiaomi China").unwrap();
+    assert_eq!(xiaomi["base_url_override"], "https://token-plan-cn.xiaomimimo.com/v1/chat/completions");
+}
+
+#[tokio::test]
+async fn sign_in_quota_is_read_cached_and_never_shown_as_zero() {
+    let e = setup().await;
+    let done: Value = e.chatgpt("ac_ok", json!({})).await.json().await.unwrap();
+    let codex = done["id"].as_str().unwrap().to_string();
+    e.point_codex_at_mock(&codex).await;
+    let claude: Value = e.claude("ac_ok", json!({}), "3000").await.json().await.unwrap();
+    e.admin_post("/connections", json!({"provider_id": "openai", "name": "OpenAI key", "api_key": "sk-quota-fake"})).await;
+
+    let r = e.http.get(format!("{}/admin/api/quota", e.gw)).bearer_auth(&e.admin).send().await.unwrap();
+    let text = r.text().await.unwrap();
+    for secret in ["access-1", "refresh-1", "sk-ant-oat01-access-1", "sk-quota-fake"] {
+        assert!(!text.contains(secret), "the quota list shows {secret}");
+    }
+    let list: Value = serde_json::from_str(&text).unwrap();
+    let by = |id: &str| list.as_array().unwrap().iter().find(|i| i["connection_id"] == id).cloned().unwrap();
+    let c = by(&codex);
+    assert_eq!(c["kind"], "chatgpt");
+    assert_eq!(c["quota"]["status"], "ok", "{c}");
+    assert_eq!(c["quota"]["reading"]["plan"], "plus");
+    let labels: Vec<&str> = c["quota"]["reading"]["windows"].as_array().unwrap().iter().map(|w| w["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["5-hour", "Weekly", "Code review, weekly"]);
+    assert_eq!(c["quota"]["reading"]["windows"][0]["used_percent"], 42.0);
+    let sent = e.mock_state.bodies.lock().unwrap().iter().find(|b| b.0 == "usage:chatgpt").unwrap().1.clone();
+    assert_eq!(sent, json!({"token": "access-1", "account": "acc-123"}));
+    let cl = by(claude["id"].as_str().unwrap());
+    assert_eq!(cl["kind"], "claude");
+    assert_eq!(cl["quota"]["reading"]["windows"].as_array().unwrap().len(), 3);
+    let key_account = list.as_array().unwrap().iter().find(|i| i["provider"] == "openai").unwrap();
+    assert_eq!(key_account["quota"]["status"], "unsupported");
+
+    e.admin_get("/quota").await;
+    assert_eq!(e.mock_calls("usage:chatgpt"), 1, "a reading is reused for five minutes");
+
+    *e.mock_state.usage_status.lock().unwrap() = 500;
+    let q = e.admin_post(&format!("/quota/{codex}/refresh"), json!({})).await;
+    assert_eq!(q["status"], "stale", "a failed read keeps the last good one: {q}");
+    assert_eq!(q["reading"]["windows"][0]["used_percent"], 42.0);
+    assert!(q["error"].as_str().unwrap().contains("HTTP 500"));
+    assert_eq!(e.mock_calls("usage:chatgpt"), 2);
+
+    let cid = claude["id"].as_str().unwrap();
+    *e.mock_state.usage_status.lock().unwrap() = 429;
+    let q = e.admin_post(&format!("/quota/{cid}/refresh"), json!({})).await;
+    assert_eq!(q["status"], "stale");
+    assert!(q["error"].as_str().unwrap().contains("3 minutes"));
+    let before = e.mock_calls("usage:claude");
+    e.admin_post(&format!("/quota/{cid}/refresh"), json!({})).await;
+    assert_eq!(e.mock_calls("usage:claude"), before, "after a 429 Keiko waits before asking again");
+}
+
+#[tokio::test]
+async fn a_quota_read_and_a_request_renew_a_rotating_token_once() {
+    let e = setup().await;
+    let done: Value = e.chatgpt("ac_hampir_habis", json!({})).await.json().await.unwrap();
+    let id = done["id"].as_str().unwrap().to_string();
+    e.point_codex_at_mock(&id).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let k = e.key(json!({})).await;
+    let body = json!({"model": "cx/gpt-6-sol", "messages": [{"role": "user", "content": "halo"}]});
+    let chat = e.http.post(format!("{}/v1/chat/completions", e.gw)).bearer_auth(&k).json(&body).send();
+    let quota = e.http.get(format!("{}/admin/api/quota", e.gw)).bearer_auth(&e.admin).send();
+    let (chat, quota) = tokio::join!(chat, quota);
+    assert_eq!(chat.unwrap().status(), 200);
+    let list: Value = quota.unwrap().json().await.unwrap();
+    assert_eq!(list[0]["quota"]["status"], "ok", "{list}");
+    assert_eq!(e.mock_calls("token:refresh_token"), 1, "the rotating refresh token is spent once");
+    let usage = e.mock_state.bodies.lock().unwrap().iter().find(|b| b.0 == "usage:chatgpt").unwrap().1.clone();
+    assert_eq!(usage["token"], "access-2", "the quota read uses the renewed token");
 }

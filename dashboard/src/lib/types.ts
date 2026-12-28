@@ -155,6 +155,10 @@ export type Provider = {
   connection_count: number;
   /** Off means the gateway lists none of its models and refuses calls to them. */
   enabled: boolean;
+  /** What `enabled` would be without an admin's choice: on once it has an account, or needs none. */
+  enabled_by_default: boolean;
+  /** An admin has turned it on or off by hand. */
+  state_set: boolean;
   service_kinds: string[];
 };
 
@@ -186,13 +190,35 @@ export type Model = {
   kind: string;
   provider: string;
   provider_name: string;
+  /** How the provider signs in: `apikey`, `oauth`, `cookie` or `none`. */
+  auth_type?: string;
   custom: boolean;
   connected: boolean;
   context_window: number | null;
   disabled: boolean;
   provider_enabled: boolean;
   pricing: Price | null;
+  meta?: ModelMeta | null;
 };
+
+/** Reasoning levels, weakest first, as the gateway names them. */
+export const reasoningLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/** Limits, modalities and reasoning from the model metadata. Fields the sources lack are missing. */
+export type ModelMeta = {
+  /** Input limit: the most tokens the prompt can hold. */
+  context?: number;
+  max_output?: number;
+  input?: string[];
+  output?: string[];
+  reasoning?: { levels: string[]; default?: string; adaptive?: boolean; always_on?: boolean; fixed?: string };
+  /** Source of each field, such as `codex-models:gpt-6-astra` or `9router-registry:kiro/gpt-5.6-sol`. */
+  src?: Record<string, string>;
+  /** Fields that are the model maker's figures, not the serving provider's. */
+  maker?: string[];
+};
+
+export type MetaSource = { name: string; url: string; license: string; synced_at: string };
 
 export type PriceOverride = Price & { provider_id: string; model_id: string };
 
@@ -309,4 +335,28 @@ export type TokenCount = {
   context_window: number | null;
   pricing: Price | null;
   cost: { input_usd: number; output_usd: number; total_usd: number } | null;
+};
+
+/** One usage window of a sign-in, such as ChatGPT's 5-hour limit. */
+export type QuotaWindow = { id: string; label: string; used_percent: number; resets_at: string | null; window_seconds: number | null };
+
+/** What the gateway last read of a sign-in's plan limits. */
+export type QuotaState = {
+  status: "ok" | "stale" | "unavailable" | "unsupported";
+  reading: { plan: string | null; windows: QuotaWindow[]; limit_reached: boolean; reset_credits: number | null } | null;
+  read_at: string | null;
+  error: string | null;
+};
+
+/** One active provider account on the Account limits page. */
+export type AccountQuota = {
+  connection_id: string;
+  provider: string;
+  provider_name: string;
+  name: string;
+  auth_type: string;
+  kind: "chatgpt" | "claude" | null;
+  priority: number;
+  paused: { model: string | null; remaining_ms: number; status: number }[];
+  quota: QuotaState;
 };
