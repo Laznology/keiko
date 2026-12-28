@@ -336,3 +336,27 @@ export type TokenCount = {
   pricing: Price | null;
   cost: { input_usd: number; output_usd: number; total_usd: number } | null;
 };
+
+/** One usage window of a sign-in, such as ChatGPT's 5-hour limit. */
+export type QuotaWindow = { id: string; label: string; used_percent: number; resets_at: string | null; window_seconds: number | null };
+
+/** What the gateway last read of a sign-in's plan limits. */
+export type QuotaState = {
+  status: "ok" | "stale" | "unavailable" | "unsupported";
+  reading: { plan: string | null; windows: QuotaWindow[]; limit_reached: boolean; reset_credits: number | null } | null;
+  read_at: string | null;
+  error: string | null;
+};
+
+/** One active provider account on the Account limits page. */
+export type AccountQuota = {
+  connection_id: string;
+  provider: string;
+  provider_name: string;
+  name: string;
+  auth_type: string;
+  kind: "chatgpt" | "claude" | null;
+  priority: number;
+  paused: { model: string | null; remaining_ms: number; status: number }[];
+  quota: QuotaState;
+};

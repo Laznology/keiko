@@ -244,6 +244,7 @@ pub async fn finish_chatgpt(State(s): State<AppState>, a: Admin, Json(r): Json<F
             .execute(&s.db)
             .await?;
         s.clear_cooldown(&id);
+        crate::quota::forget(&id);
     } else {
         sqlx::query("INSERT INTO provider_connections (id, provider_id, name, auth_type, secret_enc, refresh_token_enc, token_expires_at, oauth_token_url, oauth_client_id, extra_headers) VALUES ($1,$2,$3,'oauth',$4,$5,$6,$7,$8,$9)")
             .bind(id)
@@ -311,6 +312,7 @@ pub async fn finish_claude(State(s): State<AppState>, a: Admin, Json(r): Json<Fi
             .execute(&s.db)
             .await?;
         s.clear_cooldown(&id);
+        crate::quota::forget(&id);
     } else {
         sqlx::query("INSERT INTO provider_connections (id, provider_id, name, auth_type, secret_enc, refresh_token_enc, token_expires_at, oauth_token_url, oauth_client_id) VALUES ($1,$2,$3,'oauth',$4,$5,$6,$7,$8)")
             .bind(id)
@@ -363,6 +365,7 @@ pub async fn update_connection(State(s): State<AppState>, a: Admin, Path(id): Pa
 pub async fn delete_connection(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid>) -> Result<Json<Value>, ApiError> {
     a.require(Role::Admin)?;
     sqlx::query("DELETE FROM provider_connections WHERE id = $1").bind(id).execute(&s.db).await?;
+    crate::quota::forget(&id);
     reload_rt(&s).await?;
     super::audit(&s, &a, "connection.delete", &id.to_string(), json!({})).await;
     Ok(Json(json!({"ok": true})))

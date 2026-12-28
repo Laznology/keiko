@@ -72,6 +72,8 @@ pub fn router() -> Router<AppState> {
         .route("/analytics/summary", get(observe::summary))
         .route("/analytics/timeseries", get(observe::timeseries))
         .route("/analytics/cooldowns", get(observe::cooldowns))
+        .route("/quota", get(observe::quota))
+        .route("/quota/{id}/refresh", post(observe::refresh_quota))
         .route("/mcp/servers", get(observe::list_mcp).post(observe::create_mcp))
         .route("/mcp/servers/{id}", patch(observe::update_mcp).delete(observe::delete_mcp))
         .route("/mcp/tools", get(observe::mcp_tools))

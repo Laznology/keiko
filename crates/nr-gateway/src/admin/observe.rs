@@ -223,6 +223,44 @@ pub async fn cooldowns(State(s): State<AppState>, _a: Admin) -> Json<Value> {
     Json(json!(list))
 }
 
+/// Every active provider account with its state: paused after an error, and for ChatGPT
+/// and Claude sign-ins the plan limits their usage endpoint reports. This page and
+/// [`cooldowns`] read the same pauses; this one adds the limits.
+pub async fn quota(State(s): State<AppState>, _a: Admin) -> Json<Value> {
+    let rt = s.rt();
+    let now = Instant::now();
+    let conns: Vec<_> = rt.connections.values().flatten().cloned().collect();
+    let names: HashMap<String, String> = conns.iter().filter_map(|c| Some((c.provider_id.clone(), rt.catalog.get(&c.provider_id)?.name.clone()))).collect();
+    drop(rt);
+    let quotas = futures::future::join_all(conns.iter().map(|c| crate::quota::get(&s, c, false))).await;
+    let mut list: Vec<Value> = conns
+        .iter()
+        .zip(quotas)
+        .map(|(c, q)| {
+            let id = c.id.to_string();
+            let paused: Vec<Value> = s
+                .cooldowns
+                .iter()
+                .filter(|e| e.until > now && (e.key() == &id || e.key().starts_with(&format!("{id}|"))))
+                .map(|e| json!({"model": e.key().split_once('|').map(|(_, m)| m.to_string()), "remaining_ms": (e.until - now).as_millis() as u64, "status": e.reason_status}))
+                .collect();
+            json!({
+                "connection_id": id, "provider": c.provider_id, "provider_name": names.get(&c.provider_id).cloned().unwrap_or_else(|| c.provider_id.clone()),
+                "name": c.name, "auth_type": c.auth_type, "kind": crate::quota::kind(c), "priority": c.priority, "paused": paused, "quota": q,
+            })
+        })
+        .collect();
+    list.sort_by_key(|v| (v["kind"].is_null(), v["provider_name"].as_str().unwrap_or("").to_lowercase(), v["priority"].as_i64().unwrap_or(0)));
+    Json(json!(list))
+}
+
+/// Reads one sign-in's limits again now, unless its usage endpoint asked Keiko to wait.
+pub async fn refresh_quota(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Member)?;
+    let conn = s.rt().connections.values().flatten().find(|c| c.id == id).cloned().ok_or_else(ApiError::not_found)?;
+    Ok(Json(json!(crate::quota::get(&s, &conn, true).await)))
+}
+
 #[derive(Deserialize)]
 pub struct McpReq {
     pub name: String,

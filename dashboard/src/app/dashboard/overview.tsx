@@ -196,7 +196,7 @@ function Attention() {
           ))}
           {cooling.map((c) => (
             <li key={c.connection_id + c.model} className="px-4 py-3">
-              <Link href="/dashboard/providers" className="font-medium hover:underline">
+              <Link href="/dashboard/quota" className="font-medium hover:underline">
                 {c.name || c.provider}
               </Link>
               <p className="mt-0.5">

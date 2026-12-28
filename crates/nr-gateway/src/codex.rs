@@ -26,7 +26,7 @@ pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 const SCOPE: &str = "openid profile email offline_access";
 /// Backend menolak model baru bila versi klien terlalu lama.
-const CLI_VERSION: &str = "0.177.1";
+pub(crate) const CLI_VERSION: &str = "0.177.1";
 const FLOW_MINUTES: i64 = 30;
 const DEFAULT_INSTRUCTIONS: &str = "You are a helpful assistant.";
 

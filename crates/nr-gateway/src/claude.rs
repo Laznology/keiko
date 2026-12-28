@@ -25,8 +25,8 @@ use crate::state::{AppState, Connection};
 pub const PROVIDER: &str = "claude";
 pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const SCOPE: &str = "org:create_api_key user:profile user:inference";
-const CLI_VERSION: &str = "2.1.337";
-const ENTRYPOINT: &str = "cli";
+pub(crate) const CLI_VERSION: &str = "2.1.337";
+pub(crate) const ENTRYPOINT: &str = "cli";
 const FLOW_MINUTES: i64 = 30;
 
 const BETA: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,per-turn-control-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,advanced-tool-use-2025-11-20,effort-2025-11-24";

@@ -20,6 +20,8 @@ use nr_gateway::config::Config;
 #[derive(Clone, Default)]
 struct Mock {
     bodies: Arc<Mutex<Vec<(String, Value)>>>,
+    /// HTTP status the usage endpoints answer with; 0 means a normal answer.
+    usage_status: Arc<Mutex<u16>>,
 }
 
 fn bearer(h: &HeaderMap) -> String {
@@ -125,6 +127,31 @@ async fn mock_openai_token(State(m): State<Mock>, Form(f): Form<HashMap<String, 
     Json(json!({"access_token": format!("access-{n}"), "refresh_token": format!("refresh-{n}"), "id_token": id_token, "expires_in": expires})).into_response()
 }
 
+/// ChatGPT's usage endpoint, made up: two windows with their lengths and a code review limit.
+async fn mock_chatgpt_usage(State(m): State<Mock>, h: HeaderMap) -> Response {
+    m.bodies.lock().unwrap().push(("usage:chatgpt".into(), json!({"token": bearer(&h), "account": h.get("chatgpt-account-id").and_then(|v| v.to_str().ok())})));
+    let status = *m.usage_status.lock().unwrap();
+    if status != 0 {
+        return (StatusCode::from_u16(status).unwrap(), Json(json!({"error": "made-up failure"}))).into_response();
+    }
+    Json(json!({
+        "plan_type": "plus",
+        "rate_limit": {"limit_reached": false, "primary_window": {"used_percent": 42, "limit_window_seconds": 18000, "reset_after_seconds": 3600}, "secondary_window": {"used_percent": 12, "limit_window_seconds": 604800, "reset_after_seconds": 400000}},
+        "code_review_rate_limit": {"primary_window": {"used_percent": 3, "limit_window_seconds": 604800, "reset_after_seconds": 500000}},
+        "rate_limit_reset_credits": {"available_count": 1}
+    })).into_response()
+}
+
+/// Claude's OAuth usage endpoint, made up.
+async fn mock_claude_usage(State(m): State<Mock>, h: HeaderMap) -> Response {
+    m.bodies.lock().unwrap().push(("usage:claude".into(), json!({"token": bearer(&h), "beta": h.get("anthropic-beta").and_then(|v| v.to_str().ok())})));
+    let status = *m.usage_status.lock().unwrap();
+    if status != 0 {
+        return (StatusCode::from_u16(status).unwrap(), Json(json!({"error": "made-up failure"}))).into_response();
+    }
+    Json(json!({"five_hour": {"utilization": 64.0, "resets_at": "2030-01-01T05:00:00Z"}, "seven_day": {"utilization": 21.0, "resets_at": "2030-01-05T00:00:00Z"}, "seven_day_opus": {"utilization": 80.0, "resets_at": "2030-01-05T00:00:00Z"}})).into_response()
+}
+
 /// Backend Codex tiruan: menolak body di luar kontrak dan selalu menjawab SSE.
 async fn mock_codex(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) -> Response {
     m.bodies.lock().unwrap().push((bearer(&h), b.clone()));
@@ -175,6 +202,8 @@ async fn spawn_mock() -> (String, Mock) {
         .route("/oauth/token", post(mock_openai_token))
         .route("/anthropic/oauth/token", post(mock_anthropic_token))
         .route("/codex/responses", post(mock_codex))
+        .route("/wham/usage", axum::routing::get(mock_chatgpt_usage))
+        .route("/anthropic/api/oauth/usage", axum::routing::get(mock_claude_usage))
         .route("/v1/systemone", post(mock_systemone))
         .with_state(m.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1293,4 +1322,75 @@ async fn ninerouter_import_tells_workspace_members_apart_and_maps_regions() {
     let conns = e.admin_get("/connections").await;
     let xiaomi = conns.as_array().unwrap().iter().find(|c| c["name"] == "Xiaomi China").unwrap();
     assert_eq!(xiaomi["base_url_override"], "https://token-plan-cn.xiaomimimo.com/v1/chat/completions");
+}
+
+#[tokio::test]
+async fn sign_in_quota_is_read_cached_and_never_shown_as_zero() {
+    let e = setup().await;
+    let done: Value = e.chatgpt("ac_ok", json!({})).await.json().await.unwrap();
+    let codex = done["id"].as_str().unwrap().to_string();
+    e.point_codex_at_mock(&codex).await;
+    let claude: Value = e.claude("ac_ok", json!({}), "3000").await.json().await.unwrap();
+    e.admin_post("/connections", json!({"provider_id": "openai", "name": "OpenAI key", "api_key": "sk-quota-fake"})).await;
+
+    let r = e.http.get(format!("{}/admin/api/quota", e.gw)).bearer_auth(&e.admin).send().await.unwrap();
+    let text = r.text().await.unwrap();
+    for secret in ["access-1", "refresh-1", "sk-ant-oat01-access-1", "sk-quota-fake"] {
+        assert!(!text.contains(secret), "the quota list shows {secret}");
+    }
+    let list: Value = serde_json::from_str(&text).unwrap();
+    let by = |id: &str| list.as_array().unwrap().iter().find(|i| i["connection_id"] == id).cloned().unwrap();
+    let c = by(&codex);
+    assert_eq!(c["kind"], "chatgpt");
+    assert_eq!(c["quota"]["status"], "ok", "{c}");
+    assert_eq!(c["quota"]["reading"]["plan"], "plus");
+    let labels: Vec<&str> = c["quota"]["reading"]["windows"].as_array().unwrap().iter().map(|w| w["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["5-hour", "Weekly", "Code review, weekly"]);
+    assert_eq!(c["quota"]["reading"]["windows"][0]["used_percent"], 42.0);
+    let sent = e.mock_state.bodies.lock().unwrap().iter().find(|b| b.0 == "usage:chatgpt").unwrap().1.clone();
+    assert_eq!(sent, json!({"token": "access-1", "account": "acc-123"}));
+    let cl = by(claude["id"].as_str().unwrap());
+    assert_eq!(cl["kind"], "claude");
+    assert_eq!(cl["quota"]["reading"]["windows"].as_array().unwrap().len(), 3);
+    let key_account = list.as_array().unwrap().iter().find(|i| i["provider"] == "openai").unwrap();
+    assert_eq!(key_account["quota"]["status"], "unsupported");
+
+    e.admin_get("/quota").await;
+    assert_eq!(e.mock_calls("usage:chatgpt"), 1, "a reading is reused for five minutes");
+
+    *e.mock_state.usage_status.lock().unwrap() = 500;
+    let q = e.admin_post(&format!("/quota/{codex}/refresh"), json!({})).await;
+    assert_eq!(q["status"], "stale", "a failed read keeps the last good one: {q}");
+    assert_eq!(q["reading"]["windows"][0]["used_percent"], 42.0);
+    assert!(q["error"].as_str().unwrap().contains("HTTP 500"));
+    assert_eq!(e.mock_calls("usage:chatgpt"), 2);
+
+    let cid = claude["id"].as_str().unwrap();
+    *e.mock_state.usage_status.lock().unwrap() = 429;
+    let q = e.admin_post(&format!("/quota/{cid}/refresh"), json!({})).await;
+    assert_eq!(q["status"], "stale");
+    assert!(q["error"].as_str().unwrap().contains("3 minutes"));
+    let before = e.mock_calls("usage:claude");
+    e.admin_post(&format!("/quota/{cid}/refresh"), json!({})).await;
+    assert_eq!(e.mock_calls("usage:claude"), before, "after a 429 Keiko waits before asking again");
+}
+
+#[tokio::test]
+async fn a_quota_read_and_a_request_renew_a_rotating_token_once() {
+    let e = setup().await;
+    let done: Value = e.chatgpt("ac_hampir_habis", json!({})).await.json().await.unwrap();
+    let id = done["id"].as_str().unwrap().to_string();
+    e.point_codex_at_mock(&id).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let k = e.key(json!({})).await;
+    let body = json!({"model": "cx/gpt-6-sol", "messages": [{"role": "user", "content": "halo"}]});
+    let chat = e.http.post(format!("{}/v1/chat/completions", e.gw)).bearer_auth(&k).json(&body).send();
+    let quota = e.http.get(format!("{}/admin/api/quota", e.gw)).bearer_auth(&e.admin).send();
+    let (chat, quota) = tokio::join!(chat, quota);
+    assert_eq!(chat.unwrap().status(), 200);
+    let list: Value = quota.unwrap().json().await.unwrap();
+    assert_eq!(list[0]["quota"]["status"], "ok", "{list}");
+    assert_eq!(e.mock_calls("token:refresh_token"), 1, "the rotating refresh token is spent once");
+    let usage = e.mock_state.bodies.lock().unwrap().iter().find(|b| b.0 == "usage:chatgpt").unwrap().1.clone();
+    assert_eq!(usage["token"], "access-2", "the quota read uses the renewed token");
 }
