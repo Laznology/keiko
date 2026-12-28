@@ -20,6 +20,8 @@ use keiko_gateway::config::Config;
 #[derive(Clone, Default)]
 struct Mock {
     bodies: Arc<Mutex<Vec<(String, Value)>>>,
+    headers: Arc<Mutex<Vec<HeaderMap>>>,
+    urls: Arc<Mutex<Vec<String>>>,
     /// HTTP status the usage endpoints answer with; 0 means a normal answer.
     usage_status: Arc<Mutex<u16>>,
 }
@@ -52,7 +54,9 @@ async fn mock_openai(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) 
     Json(json!({"id": "c1", "object": "chat.completion", "model": b["model"], "choices": [{"index": 0, "message": {"role": "assistant", "content": "Halo dunia"}, "finish_reason": "stop"}], "usage": usage})).into_response()
 }
 
-async fn mock_claude(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) -> Response {
+async fn mock_claude(State(m): State<Mock>, h: HeaderMap, uri: axum::http::Uri, Json(b): Json<Value>) -> Response {
+    m.headers.lock().unwrap().push(h.clone());
+    m.urls.lock().unwrap().push(uri.to_string());
     let xkey = h.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let key = if xkey.is_empty() { bearer(&h) } else { xkey };
     m.bodies.lock().unwrap().push((key, b.clone()));
@@ -200,7 +204,7 @@ async fn spawn_mock() -> (String, Mock) {
         .route("/v1/embeddings", post(mock_embeddings))
         .route("/mcp", post(mock_mcp))
         .route("/oauth/token", post(mock_openai_token))
-        .route("/anthropic/oauth/token", post(mock_anthropic_token))
+        .route("/anthropic/v1/oauth/token", post(mock_anthropic_token))
         .route("/codex/responses", post(mock_codex))
         .route("/wham/usage", axum::routing::get(mock_chatgpt_usage))
         .route("/anthropic/api/oauth/usage", axum::routing::get(mock_claude_usage))
@@ -686,6 +690,7 @@ impl Env {
     /// Login Claude Code sampai selesai dengan port dashboard pilihan. Mengembalikan respons `finish`.
     async fn claude(&self, code: &str, extra: Value, port: &str) -> reqwest::Response {
         let start = self.admin_post(&format!("/connections/claude/start?port={port}"), json!({})).await;
+        assert!(start["url"].as_str().unwrap().starts_with("https://claude.ai/oauth/authorize?"), "{:?}", start["url"]);
         let url = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
         let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
         assert_eq!(q["redirect_uri"], format!("http://localhost:{port}/callback"));
@@ -1128,6 +1133,14 @@ async fn claude_sign_in_then_chat_through_claude_oauth() {
     assert_eq!(sys[1]["text"], "You are Claude Code, Anthropic's official CLI for Claude.");
     let md: Value = serde_json::from_str(sent["metadata"]["user_id"].as_str().unwrap()).unwrap();
     assert!(md["device_id"].is_string());
+    // Header OAuth mengikuti 9router: beta per model, sesi, dan tanpa klaim arch/os palsu.
+    let hdr = e.mock_state.headers.lock().unwrap().last().unwrap().clone();
+    let beta = hdr.get("anthropic-beta").and_then(|b| b.to_str().ok()).unwrap_or("");
+    assert!(beta.contains("claude-code-20250219") && beta.contains("oauth-2025-04-20"), "{beta}");
+    assert!(hdr.get("x-claude-code-session-id").is_some(), "sesi dikirim");
+    assert_eq!(hdr.get("user-agent").and_then(|v| v.to_str().ok()), Some("claude-cli/2.1.337 (external, cli)"));
+    assert_eq!(hdr.get("accept").and_then(|v| v.to_str().ok()), Some("application/json"));
+    assert!(e.mock_state.urls.lock().unwrap().last().is_some_and(|u| u.ends_with("/v1/messages?beta=true")), "{:?}", e.mock_state.urls.lock().unwrap());
     // Login ulang tidak menambah akun.
     let again: Value = e.claude("ac_ok", json!({"connection_id": id}), "3100").await.json().await.unwrap();
     assert_eq!(again["id"], id);

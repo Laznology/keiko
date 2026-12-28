@@ -11,12 +11,12 @@ const messages: Record<string, string> = {
   password_has_email: "The password can't contain your email address.",
   password_reused: "You've used that password before. Choose a new one.",
   password_wrong: "Your current password is incorrect.",
-  oauth_no_code: "That address has no sign-in code. Copy the whole address, starting with http://localhost:1455.",
-  oauth_denied: "The sign-in was cancelled, or OpenAI refused it. Open the sign-in page and try again.",
+  oauth_no_code: "That address has no sign-in code. Copy the whole address from the browser.",
+  oauth_denied: "The sign-in was cancelled or refused. Open the sign-in page and try again.",
   oauth_state_mismatch: "That address is from an earlier attempt. Open the sign-in page again and paste the new address.",
   oauth_flow_expired: "This attempt has expired. Close this window and start again.",
-  oauth_exchange_failed: "OpenAI refused the code. Each code works once and only for a few minutes, so open the sign-in page again.",
-  oauth_unreachable: "The gateway can't reach OpenAI. Check its internet access.",
+  oauth_exchange_failed: "The provider refused the code. Each code works once and only for a few minutes, so open the sign-in page again.",
+  oauth_unreachable: "The gateway can't reach the provider. Check its internet access.",
 };
 
 export class ApiError extends Error {

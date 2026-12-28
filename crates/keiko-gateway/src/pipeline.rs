@@ -321,7 +321,11 @@ pub async fn attempt_all(
             let built = if systemone {
                 crate::systemone::url(&pdef.id, conn.as_ref(), &cand.model).map(|url| executor::Target { url, headers: executor::headers_for(&pdef, conn.as_ref(), &Format::Openai, false), body: crate::systemone::body(&body_up, &cand.model) })
             } else {
-                executor::build(&pdef, conn.as_ref(), &cand.model, body_up.clone(), stream)
+                {
+                    let beta = ctx.headers_json.get("anthropic-beta").and_then(|v| v.as_str()).unwrap_or("");
+                    let hints = executor::ClientHints { user_agent: ctx.user_agent.as_deref().unwrap_or(""), anthropic_beta: beta };
+                    executor::build(&pdef, conn.as_ref(), &cand.model, body_up.clone(), stream, &hints)
+                }
             };
             let target = match built {
                 Ok(mut t) => {

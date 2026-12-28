@@ -387,7 +387,7 @@ pub async fn test_connection(State(s): State<AppState>, a: Admin, Path(id): Path
     let oa = json!({"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "Reply with: ok"}]});
     let body_up = keiko_core::translate::translate_request(&keiko_core::Format::Openai, &fmt, oa).map_err(|e| ApiError::bad(e.to_string()))?;
     let conn = s.ensure_fresh(&conn).await;
-    let t = executor::build(&p, Some(&conn), &model, body_up, false).map_err(ApiError::bad)?;
+    let t = executor::build(&p, Some(&conn), &model, body_up, false, &executor::ClientHints::default()).map_err(ApiError::bad)?;
     let start = Instant::now();
     let r = s.client_for(conn.proxy_url.as_deref()).post(&t.url).headers(t.headers).json(&t.body).send().await;
     let ms = start.elapsed().as_millis() as u64;

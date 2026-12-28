@@ -110,7 +110,18 @@ pub fn headers_for(provider: &ProviderDef, conn: Option<&Connection>, fmt: &Form
 }
 
 /// Susun target upstream lengkap.
-pub fn build(provider: &ProviderDef, conn: Option<&Connection>, model: &str, mut body: Value, stream: bool) -> Result<Target, String> {
+pub struct ClientHints<'a> {
+    pub user_agent: &'a str,
+    pub anthropic_beta: &'a str,
+}
+
+impl Default for ClientHints<'_> {
+    fn default() -> Self {
+        ClientHints { user_agent: "", anthropic_beta: "" }
+    }
+}
+
+pub fn build(provider: &ProviderDef, conn: Option<&Connection>, model: &str, mut body: Value, stream: bool, client: &ClientHints<'_>) -> Result<Target, String> {
     let fmt = provider.wire_format();
     if !fmt.is_supported_upstream() {
         return Err(format!("format upstream '{}' milik provider {} belum diporting ke Keiko", fmt.as_str(), provider.id));
@@ -136,6 +147,11 @@ pub fn build(provider: &ProviderDef, conn: Option<&Connection>, model: &str, mut
     if stream && matches!(fmt, Format::Openai | Format::Ollama) {
         body["stream_options"] = json!({"include_usage": true});
     }
+    if fmt == Format::Claude {
+        if let Some(o) = body.as_object_mut() {
+            o.remove("temperature");
+        }
+    }
     let mut headers = headers_for(provider, conn, &fmt, stream);
     if provider.id == codex::PROVIDER {
         body = codex::prepare(model, body);
@@ -147,12 +163,16 @@ pub fn build(provider: &ProviderDef, conn: Option<&Connection>, model: &str, mut
         if let Some(c) = conn {
             let (prepared, _) = claude::prepare(c, body);
             body = prepared;
-            for (k, v) in claude::headers(c, &base) {
+            for (k, v) in claude::headers(c, &base, client.user_agent, client.anthropic_beta, &body) {
                 put(&mut headers, k, &v);
             }
         }
     }
-    Ok(Target { url: endpoint_url(&base, &fmt, model, stream), headers, body })
+    let mut url = endpoint_url(&base, &fmt, model, stream);
+    if provider.id == claude::PROVIDER && !url.contains('?') {
+        url.push_str("?beta=true");
+    }
+    Ok(Target { url, headers, body })
 }
 
 /// Baca respons non-stream. Backend yang selalu menjawab SSE (Codex) dirangkai jadi satu

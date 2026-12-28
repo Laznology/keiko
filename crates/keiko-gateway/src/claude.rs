@@ -29,7 +29,6 @@ pub(crate) const CLI_VERSION: &str = "2.1.337";
 pub(crate) const ENTRYPOINT: &str = "cli";
 const FLOW_MINUTES: i64 = 30;
 
-const BETA: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,mid-conversation-tool-changes-2026-07-01,per-turn-control-2026-07-01,inline-tools-2026-09-15,advisor-tool-2026-03-01,advanced-tool-use-2025-11-20,effort-2025-11-24";
 const SYSTEM_PROMPT: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 const BILLING_PREFIX: &str = "x-anthropic-billing-header:";
 
@@ -37,6 +36,10 @@ const BILLING_PREFIX: &str = "x-anthropic-billing-header:";
 pub fn redirect_uri(port: &str) -> String {
     format!("http://localhost:{port}/callback")
 }
+
+/// Halaman login milik Claude Code (`claude.ai`), bukan API host. `anthropic_auth_url`
+/// hanya dipakai untuk endpoint token dan kuota.
+pub const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
 
 #[derive(Serialize, Deserialize)]
 struct Flow {
@@ -63,7 +66,7 @@ pub fn start(state: &AppState, user: Uuid, port: &str) -> (String, String) {
         .append_pair("state", &flow.state)
         .finish();
     let sealed = state.crypto.encrypt(&json!(flow).to_string());
-    (format!("{}/oauth/authorize?{query}", state.cfg.anthropic_auth_url.trim_end_matches('/')), sealed)
+    (format!("{AUTHORIZE_URL}?{query}"), sealed)
 }
 
 /// Ambil code dari tempelan: alamat callback lengkap, query-nya saja, `code#state`, atau code polos.
@@ -144,7 +147,7 @@ pub async fn finish(state: &AppState, user: Uuid, sealed: &str, pasted: &str) ->
 }
 
 pub fn token_url(state: &AppState) -> String {
-    format!("{}/oauth/token", state.cfg.anthropic_auth_url.trim_end_matches('/'))
+    format!("{}/v1/oauth/token", state.cfg.anthropic_auth_url.trim_end_matches('/'))
 }
 
 /// Body refresh token Claude: JSON, hanya `client_id` (tanpa client secret).
@@ -157,8 +160,14 @@ fn is_oauth(conn: &Connection) -> bool {
 }
 
 fn is_official(base: &str) -> bool {
-    let t = base.trim().trim_end_matches('/');
-    t == "https://api.anthropic.com" || t == "https://api.anthropic.com/v1" || t == "https://api.anthropic.com/v1/messages"
+    let raw = base.trim();
+    if raw.is_empty() {
+        return true;
+    }
+    match url::Url::parse(raw) {
+        Ok(u) => u.scheme() == "https" && u.host_str() == Some("api.anthropic.com") && matches!(u.port(), None | Some(443)),
+        Err(_) => false,
+    }
 }
 
 fn first_user_text(body: &Value) -> String {
@@ -326,9 +335,171 @@ fn has_identity(system: &Value) -> bool {
     texts.iter().any(|t| t.contains("You are Claude Code") || t.contains("Claude Agent SDK"))
 }
 
-/// Siapkan body untuk Anthropic dengan token OAuth Claude Code: identitas Claude Code,
-/// baris billing bertanda `cch`, dan `metadata.user_id` berbentuk JSON.
+fn canonical_model(model: &str) -> String {
+    let m = model.to_lowercase();
+    let m = m.split('[').next().unwrap_or(&m).to_string();
+    m.rsplit('/').next().unwrap_or(&m).to_string()
+}
+
+fn is_heavy(model: &str) -> bool {
+    let c = canonical_model(model);
+    c.starts_with("claude-opus") || c.starts_with("claude-sonnet")
+}
+
+fn is_sonnet5(model: &str) -> bool {
+    let c = canonical_model(model);
+    c == "claude-sonnet-5" || c.starts_with("claude-sonnet-5-")
+}
+
+/// Klien Claude Code asli (UA + X-App + beta/billing + entrypoint native). Salinan
+/// `detectClaudeCodeRequest` 9router; dipakai hanya untuk memilih bentuk header, bukan auth.
+fn confirmed_native(ua: &str, x_app: &str, client_beta: &str, body: &Value) -> bool {
+    let entrypoint = ua
+        .split("claude-cli/")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').nth(1))
+        .and_then(|p| p.strip_prefix("(external,"))
+        .map(|p| p.trim_end_matches(')').trim())
+        .unwrap_or("");
+    let native = matches!(entrypoint, "cli" | "sdk-cli" | "sdk-ts" | "claude-vscode");
+    let flags: Vec<&str> = client_beta.split(',').map(str::trim).filter(|f| !f.is_empty()).collect();
+    let has_cc_beta = flags.contains(&"claude-code-20250219");
+    let billing = body.get("system").and_then(|s| s.as_array()).is_some_and(|a| a.iter().any(|b| b.get("text").and_then(|t| t.as_str()).is_some_and(|t| t.starts_with(BILLING_PREFIX))));
+    let strong = x_app.trim().eq_ignore_ascii_case("cli") && !entrypoint.is_empty() && (has_cc_beta || billing);
+    strong && native && billing
+}
+
+fn body_has_mid_system(body: &Value) -> bool {
+    let Some(msgs) = body.get("messages").and_then(|m| m.as_array()) else { return false };
+    let mut saw_user = false;
+    for m in msgs {
+        match m.get("role").and_then(|r| r.as_str()) {
+            Some("user") => saw_user = true,
+            Some("system") if saw_user => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn body_has_tool_type(body: &Value, pred: impl Fn(&str, &str) -> bool) -> bool {
+    body.get("tools").and_then(|t| t.as_array()).is_some_and(|tools| {
+        tools.iter().any(|t| {
+            let ty = t.get("type").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            pred(&ty, &name)
+        })
+    })
+}
+
+fn body_has_1h_cache(body: &Value) -> bool {
+    let has_ttl = |v: &Value| v.get("cache_control").and_then(|c| c.get("ttl")).and_then(|t| t.as_str()) == Some("1h");
+    let sys = body.get("system").and_then(|s| s.as_array()).is_some_and(|a| a.iter().any(has_ttl));
+    let tools = body.get("tools").and_then(|t| t.as_array()).is_some_and(|a| a.iter().any(has_ttl));
+    let msgs = body.get("messages").and_then(|m| m.as_array()).is_some_and(|a| {
+        a.iter().any(|m| m.get("content").and_then(|c| c.as_array()).is_some_and(|blocks| blocks.iter().any(has_ttl)))
+    });
+    sys || tools || msgs
+}
+
+/// Susun header `anthropic-beta` per model dan per isi body, seperti `selectClaudeBeta`
+/// 9router. Klien Claude Code asli mempertahankan beta-nya sendiri; klien lain mendapat
+/// profil gateway.
+fn select_beta(model: &str, body: &Value, oauth: bool, client_beta: &str) -> String {
+    let native = confirmed_native(
+        body.get("__ua").and_then(|v| v.as_str()).unwrap_or(""),
+        body.get("__x_app").and_then(|v| v.as_str()).unwrap_or(""),
+        client_beta,
+        body,
+    );
+    let requested: Vec<String> = client_beta.split(',').map(str::trim).filter(|f| !f.is_empty()).map(str::to_string).collect();
+    let mut flags: Vec<String> = if native && !requested.is_empty() { requested.clone() } else { vec![] };
+    let mut add = |f: &str| {
+        if !flags.iter().any(|x| x == f) {
+            flags.push(f.to_string());
+        }
+    };
+    let heavy = is_heavy(model);
+    let sonnet5 = is_sonnet5(model);
+    let mid = body_has_mid_system(body) || requested.iter().any(|f| f == "mid-conversation-system-2026-04-07");
+    let thinking_off = body.pointer("/thinking/type").and_then(|t| t.as_str()) == Some("disabled");
+    add("claude-code-20250219");
+    if oauth { add("oauth-2025-04-20"); }
+    if requested.iter().any(|f| f == "context-1m-2025-08-07") || model.to_lowercase().contains("[1m]") {
+        add("context-1m-2025-08-07");
+    }
+    add("interleaved-thinking-2025-05-14");
+    add("thinking-token-count-2026-05-13");
+    add("context-management-2025-06-27");
+    if mid {
+        add("mid-conversation-system-2026-04-07");
+        if !sonnet5 { add("mid-conversation-tool-changes-2026-07-01"); }
+    } else if !sonnet5 && heavy {
+        add("mid-conversation-tool-changes-2026-07-01");
+    }
+    if body.get("messages").and_then(|m| m.as_array()).is_some_and(|a| a.iter().any(|m| m.get("output_config").is_some())) {
+        add("mid-conversation-output-config-2026-07-01");
+    }
+    if canonical_model(model) == "claude-opus-5-5" || canonical_model(model).contains("fable-5-1") {
+        add("per-turn-control-2026-07-01");
+    }
+    if heavy { add("inline-tools-2026-09-15"); }
+    if heavy || body_has_tool_type(body, |ty, name| ty.starts_with("advisor_") || name.starts_with("advisor_")) {
+        add("advisor-tool-2026-03-01");
+    }
+    if heavy || body_has_tool_type(body, |ty, name| ty.contains("tool_search") || name.contains("tool_search")) {
+        add("advanced-tool-use-2025-11-20");
+    }
+    if heavy { add("effort-2025-11-24"); }
+    if oauth || body_has_1h_cache(body) { add("extended-cache-ttl-2025-04-11"); }
+    if body.get("speed").and_then(|s| s.as_str()) == Some("fast") { add("fast-mode-2026-02-01"); }
+    if !thinking_off && body.pointer("/thinking/display").and_then(|d| d.as_str()) == Some("updates") {
+        add("thinking-display-updates-2026-08-18");
+    }
+    for r in &requested { add(r); }
+    flags.join(",")
+}
+
+/// Perbaiki kombinasi parameter yang ditolak Anthropic dengan HTTP 400, sama seperti
+/// `sanitizeClaudeRequestParams` 9router: tool_choice paksa saat thinking, `top_k`, `top_p`.
+fn sanitize(body: &mut Value) {
+    let thinking = matches!(body.pointer("/thinking/type").and_then(|t| t.as_str()), Some("enabled") | Some("adaptive"));
+    let forced = match body.get("tool_choice") {
+        Some(Value::String(s)) => s == "any",
+        Some(Value::Object(o)) => matches!(o.get("type").and_then(|t| t.as_str()), Some("any") | Some("tool")),
+        _ => false,
+    };
+    if forced && thinking {
+        let parallel = body.get("tool_choice").and_then(|t| t.get("disable_parallel_tool_use")).cloned();
+        if let Some(o) = body.as_object_mut() {
+            let mut auto = json!({"type": "auto"});
+            if let Some(p) = parallel { auto["disable_parallel_tool_use"] = p; }
+            o.insert("tool_choice".into(), auto);
+        }
+    }
+    if let Some(o) = body.as_object_mut() {
+        o.remove("top_k");
+        let low = o.get("top_p").is_some_and(|p| p.as_f64().map(|n| n < 0.95).unwrap_or(true));
+        if o.get("top_p").is_some() && ((thinking && low) || o.contains_key("temperature")) {
+            o.remove("top_p");
+        }
+    }
+}
+
+/// Hapus `temperature` untuk semua model Claude, sama seperti `stripUnsupportedParams`
+/// 9router (Anthropic menolaknya dengan 400 saat thinking aktif).
+fn strip_unsupported(body: &mut Value) {
+    if let Some(o) = body.as_object_mut() {
+        o.remove("temperature");
+    }
+}
+
+/// Siapkan body untuk Anthropic dengan token OAuth Claude Code: saring parameter,
+/// identitas Claude Code, baris billing bertanda `cch`, dan `metadata.user_id` JSON.
+/// Urutannya sama dengan `finalizeClaudeRequest` 9router.
 pub fn prepare(conn: &Connection, mut body: Value) -> (Value, String) {
+    strip_unsupported(&mut body);
+    sanitize(&mut body);
     if !is_oauth(conn) {
         return (body, String::new());
     }
@@ -391,12 +562,21 @@ fn sign(body: &Value) -> Value {
 }
 
 /// Header yang dipakai Claude Code untuk OAuth. `Accept` sengaja `application/json`.
-pub fn headers(conn: &Connection, base: &str) -> Vec<(&'static str, String)> {
+/// Argumen `client_ua`/`client_beta` meneruskan identitas klien yang memang Claude Code
+/// (hanya untuk memilih beta dan menyalin request id-nya), bukan dipakai untuk auth.
+pub fn headers(conn: &Connection, base: &str, client_ua: &str, client_beta: &str, body: &Value) -> Vec<(&'static str, String)> {
     if !is_oauth(conn) {
         return vec![];
     }
+    let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("");
+    let mut probe = body.clone();
+    if let Some(o) = probe.as_object_mut() {
+        o.insert("__ua".into(), json!(client_ua));
+        o.insert("__x_app".into(), json!("cli"));
+    }
+    let beta = select_beta(model, &probe, true, client_beta);
     let mut h: Vec<(&'static str, String)> = vec![
-        ("anthropic-beta", BETA.to_string()),
+        ("anthropic-beta", beta),
         ("anthropic-dangerous-direct-browser-access", "true".to_string()),
         ("user-agent", format!("claude-cli/{CLI_VERSION} (external, {ENTRYPOINT})")),
         ("x-app", "cli".to_string()),
@@ -405,13 +585,13 @@ pub fn headers(conn: &Connection, base: &str) -> Vec<(&'static str, String)> {
         ("x-stainless-package-version", "0.128.0".to_string()),
         ("x-stainless-runtime", "node".to_string()),
         ("x-stainless-lang", "js".to_string()),
-        ("x-stainless-arch", "arm64".to_string()),
-        ("x-stainless-os", "MacOS".to_string()),
         ("x-stainless-timeout", "600".to_string()),
     ];
+    if let Some(sid) = body.pointer("/metadata/user_id").and_then(|v| v.as_str()).and_then(|s| serde_json::from_str::<Value>(s).ok()).and_then(|v| v.get("session_id").and_then(|s| s.as_str()).map(str::to_string)) {
+        h.push(("x-claude-code-session-id", sid));
+    }
     if is_official(base) {
         h.push(("accept", "application/json".to_string()));
-        h.push(("accept-encoding", "gzip, deflate, br, zstd".to_string()));
     }
     h
 }
@@ -478,10 +658,68 @@ mod tests {
     }
 
     #[test]
+    fn official_base_matches_9router() {
+        assert!(is_official("https://api.anthropic.com"));
+        assert!(is_official("https://api.anthropic.com/v1/messages"));
+        assert!(is_official("https://api.anthropic.com:443/v1/messages"));
+        assert!(!is_official("http://api.anthropic.com/v1/messages"));
+        assert!(!is_official("https://api.anthropic.com.evil.example/v1/messages"));
+        assert!(!is_official("https://api.anthropic.com:8443/v1/messages"));
+    }
+
+    #[test]
     fn headers_only_for_oauth_tokens() {
-        assert!(!headers(&conn(), "https://api.anthropic.com/v1/messages").is_empty());
+        let body = json!({"model": "claude-sonnet-5", "messages": []});
+        assert!(!headers(&conn(), "https://api.anthropic.com/v1/messages", "", "", &body).is_empty());
         let mut c = conn();
         c.secret = Some("sk-ant-api03-key".into());
-        assert!(headers(&c, "https://api.anthropic.com/v1/messages").is_empty());
+        assert!(headers(&c, "https://api.anthropic.com/v1/messages", "", "", &body).is_empty());
+    }
+
+    #[test]
+    fn beta_flags_follow_model_like_9router() {
+        let body = json!({"messages": [{"role": "user", "content": "halo"}]});
+        let haiku = headers(&conn(), "https://api.anthropic.com/v1/messages", "", "", &json!({"model": "claude-haiku-4-5-20251001", "messages": body["messages"]}))[0].1.clone();
+        assert!(haiku.contains("claude-code-20250219"));
+        assert!(haiku.contains("extended-cache-ttl-2025-04-11"));
+        assert!(!haiku.contains("advanced-tool-use-2025-11-20"), "haiku bukan heavy: {haiku}");
+        assert!(!haiku.contains("advisor-tool-2026-03-01"));
+        let sonnet = headers(&conn(), "https://api.anthropic.com/v1/messages", "", "", &json!({"model": "claude-sonnet-5", "messages": body["messages"]}))[0].1.clone();
+        for f in ["claude-code-20250219", "oauth-2025-04-20", "inline-tools-2026-09-15", "advisor-tool-2026-03-01", "effort-2025-11-24", "extended-cache-ttl-2025-04-11"] {
+            assert!(sonnet.contains(f), "kurang {f}: {sonnet}");
+        }
+        assert!(!sonnet.contains("mid-conversation-tool-changes-2026-07-01"));
+        let opus = headers(&conn(), "https://api.anthropic.com/v1/messages", "", "", &json!({"model": "claude-opus-5", "messages": body["messages"]}))[0].1.clone();
+        assert!(opus.contains("mid-conversation-tool-changes-2026-07-01"));
+    }
+
+    #[test]
+    fn session_header_matches_metadata_user_id() {
+        let (b, _) = prepare(&conn(), json!({"model": "claude-sonnet-5", "max_tokens": 10, "messages": [{"role": "user", "content": "halo"}]}));
+        let h = headers(&conn(), "https://api.anthropic.com/v1/messages", "", "", &b);
+        let sid = h.iter().find(|(k, _)| *k == "x-claude-code-session-id").unwrap().1.clone();
+        let md: Value = serde_json::from_str(b["metadata"]["user_id"].as_str().unwrap()).unwrap();
+        assert_eq!(md["session_id"], sid);
+    }
+
+    #[test]
+    fn sanitize_drops_temperature_top_k_and_forced_choice() {
+        let mut b = json!({"model": "m", "temperature": 0.2, "top_k": 5, "top_p": 0.7, "thinking": {"type": "enabled", "budget_tokens": 100}, "tool_choice": {"type": "tool", "name": "t", "disable_parallel_tool_use": true}});
+        strip_unsupported(&mut b);
+        sanitize(&mut b);
+        assert!(b.get("temperature").is_none());
+        assert!(b.get("top_k").is_none());
+        assert!(b.get("top_p").is_none());
+        assert_eq!(b["tool_choice"], json!({"type": "auto", "disable_parallel_tool_use": true}));
+        assert_eq!(b["thinking"]["type"], "enabled");
+    }
+
+    #[test]
+    fn native_claude_code_beta_is_kept() {
+        let (b, _) = prepare(&conn(), json!({"model": "claude-sonnet-5", "max_tokens": 10, "messages": [{"role": "user", "content": "halo"}]}));
+        let h = headers(&conn(), "https://api.anthropic.com/v1/messages", "claude-cli/2.1.337 (external, cli)", "claude-code-20250219,foo-2026-01-01", &b);
+        let beta = &h.iter().find(|(k, _)| *k == "anthropic-beta").unwrap().1;
+        assert!(beta.contains("foo-2026-01-01"), "beta klien asli diteruskan: {beta}");
+        assert!(beta.contains("effort-2025-11-24"));
     }
 }
