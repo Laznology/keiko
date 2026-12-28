@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::meta::{MetaTable, ModelMeta};
 use crate::translate::Format;
 
 pub const EMBEDDED_PROVIDERS: &str = include_str!("../../../catalog/providers.json");
@@ -25,6 +26,16 @@ pub struct ModelDef {
     /// true bila model ini berasal dari database (custom deployed model).
     #[serde(default)]
     pub custom: bool,
+    /// Context, modalitas dan reasoning dari `catalog/model_meta.json`; `None` bila sumbernya tidak punya.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<ModelMeta>,
+}
+
+impl ModelDef {
+    /// Context window: nilai yang diisi admin menang atas sumber metadata.
+    pub fn context(&self) -> Option<i64> {
+        self.context_window.or_else(|| self.meta.as_ref().and_then(|m| m.context))
+    }
 }
 
 fn default_kind() -> String {
@@ -86,6 +97,7 @@ impl ProviderDef {
 pub struct Catalog {
     providers: Vec<ProviderDef>,
     index: HashMap<String, usize>,
+    meta: MetaTable,
 }
 
 impl Catalog {
@@ -99,7 +111,32 @@ impl Catalog {
     }
 
     pub fn embedded() -> Self {
-        Self::from_json(EMBEDDED_PROVIDERS).expect("catalog/providers.json valid")
+        let mut c = Self::from_json(EMBEDDED_PROVIDERS).expect("catalog/providers.json valid");
+        c.attach_meta(MetaTable::embedded());
+        c
+    }
+
+    /// Pasang metadata ke tiap model bawaan, lalu simpan tabelnya untuk model kustom.
+    pub fn attach_meta(&mut self, table: MetaTable) {
+        for p in &mut self.providers {
+            for m in &mut p.models {
+                m.meta = table.exact(&p.id, &m.id).cloned().or_else(|| table.by_family(&m.id));
+            }
+        }
+        self.meta = table;
+    }
+
+    /// Sumber metadata model yang dipakai katalog ini.
+    pub fn meta_source(&self) -> &crate::meta::MetaSource {
+        &self.meta.source
+    }
+
+    /// Metadata model menurut provider dan id; model di luar katalog memakai keluarganya.
+    pub fn model_meta(&self, provider: &str, model: &str) -> Option<ModelMeta> {
+        match self.get(provider).and_then(|p| p.models.iter().find(|m| m.id == model)) {
+            Some(m) => m.meta.clone(),
+            None => self.meta.by_family(model),
+        }
     }
 
     fn insert(&mut self, p: ProviderDef, allow_override: bool) -> bool {
@@ -135,7 +172,8 @@ impl Catalog {
             Some(i) => {
                 let p = &mut self.providers[i];
                 p.models.retain(|x| x.id != m.id);
-                p.models.push(ModelDef { custom: true, ..m });
+                let meta = m.meta.clone().or_else(|| self.meta.by_family(&m.id));
+                p.models.push(ModelDef { custom: true, meta, ..m });
                 true
             }
             None => false,
@@ -196,7 +234,7 @@ mod tests {
         assert!(c.get("mylab").unwrap().custom);
         assert!(c.add_custom_model(
             "mylab",
-            ModelDef { id: "llama-70b".into(), name: "L".into(), kind: "llm".into(), context_window: Some(8192), custom: false }
+            ModelDef { id: "llama-70b".into(), name: "L".into(), kind: "llm".into(), context_window: Some(8192), custom: false, meta: None }
         ));
         assert!(c.get("mylab").unwrap().models[0].custom);
     }

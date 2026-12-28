@@ -197,12 +197,42 @@ pub fn model_ids(state: &AppState, key: Option<&crate::auth::VirtualKey>) -> Vec
     out
 }
 
+/// One `/v1/models` entry. Besides the OpenAI fields it carries what a harness needs to
+/// pick settings: context window, output limit, input and output modalities, and the
+/// reasoning levels the provider accepts. Fields the metadata source lacks are left out.
+pub fn model_card(rt: &crate::state::Runtime, id: &str, owner: &str) -> Value {
+    use nr_core::model::{resolve, Resolved};
+    let mut card = json!({"id": id, "object": "model", "created": 0, "owned_by": owner});
+    let Resolved::Direct { provider, model } = resolve(id, &rt.catalog, &rt.aliases, &rt.combo_names()) else { return card };
+    let def = rt.catalog.get(&provider).and_then(|p| p.models.iter().find(|m| m.id == model));
+    let meta = def.and_then(|m| m.meta.clone()).or_else(|| rt.catalog.model_meta(&provider, &model));
+    if let Some(ctx) = def.and_then(|m| m.context()).or_else(|| meta.as_ref().and_then(|m| m.context)) {
+        card["context_window"] = json!(ctx);
+    }
+    let Some(meta) = meta else { return card };
+    if let Some(v) = meta.max_output {
+        card["max_output_tokens"] = json!(v);
+    }
+    if !meta.input.is_empty() {
+        card["input_modalities"] = json!(meta.input);
+    }
+    if !meta.output.is_empty() {
+        card["output_modalities"] = json!(meta.output);
+    }
+    card["reasoning"] = match &meta.reasoning {
+        Some(r) => json!({"supported": true, "levels": r.levels, "default": r.default, "fixed": r.fixed, "can_disable": r.levels.iter().any(|l| l == "none")}),
+        None => json!({"supported": false}),
+    };
+    card
+}
+
 pub async fn list_models(State(s): State<AppState>, RawQuery(q): RawQuery, headers: HeaderMap) -> Response {
     let key = match authenticate_key(&s, extract_api_key(&headers, q.as_deref())).await {
         Ok(k) => k,
         Err(e) => return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": e.message()}}))).into_response(),
     };
-    let data: Vec<Value> = model_ids(&s, key.as_deref()).into_iter().map(|(id, owner)| json!({"id": id, "object": "model", "created": 0, "owned_by": owner})).collect();
+    let rt = s.rt();
+    let data: Vec<Value> = model_ids(&s, key.as_deref()).into_iter().map(|(id, owner)| model_card(&rt, &id, &owner)).collect();
     Json(json!({"object": "list", "data": data})).into_response()
 }
 
@@ -212,7 +242,7 @@ pub async fn get_model(State(s): State<AppState>, Path(id): Path<String>, header
         Err(e) => return (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": e.message()}}))).into_response(),
     };
     match model_ids(&s, key.as_deref()).into_iter().find(|(m, _)| *m == id) {
-        Some((id, owner)) => Json(json!({"id": id, "object": "model", "created": 0, "owned_by": owner})).into_response(),
+        Some((id, owner)) => Json(model_card(&s.rt(), &id, &owner)).into_response(),
         None => (StatusCode::NOT_FOUND, Json(nr_core::errors::openai_error(404, "model tidak ditemukan"))).into_response(),
     }
 }
@@ -304,7 +334,7 @@ pub async fn passthrough_with(state: AppState, mut ctx: ReqCtx, path: &str) -> R
                 finalize(&state, &ctx, log.0, &budgets, Some(&s.cand), usage, 0, 200, text, None, None, Some(ms)).await;
                 let mut r = Response::new(axum::body::Body::from(bytes));
                 r.headers_mut().insert(header::CONTENT_TYPE, ct);
-                pipeline::decorate(&mut r, &ctx, &s.cand);
+                pipeline::decorate(&mut r, &ctx, &s.cand, s.reasoning.as_deref());
                 r
             }
         }

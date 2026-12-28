@@ -15,8 +15,10 @@
 pub mod catalog;
 pub mod combo;
 pub mod errors;
+pub mod meta;
 pub mod model;
 pub mod pricing;
+pub mod reasoning;
 pub mod rtk;
 pub mod sse;
 pub mod tokens;

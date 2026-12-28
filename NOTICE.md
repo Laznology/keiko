@@ -11,3 +11,5 @@ Data yang diturunkan dari repo asli (commit `e6214d7`, v0.6.5):
 - Filter `dedup-log` dan tahap normalize RTK di `crates/nr-core/src/rtk.rs` mengikuti `open-sse/rtk/`.
 
 Ekstraksi dilakukan secara statis oleh `scripts/extract-catalog.mjs` (parse AST dengan acorn, hanya literal yang dievaluasi). Pemberitahuan hak cipta MIT asli disertakan di `LICENSE`.
+
+`catalog/model_meta.json` diturunkan dari [LiteLLM](https://github.com/BerriAI/litellm) `model_prices_and_context_window.json` (lisensi MIT, hak cipta Berri AI) oleh `scripts/sync-model-meta.mjs`.

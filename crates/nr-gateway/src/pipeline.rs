@@ -73,6 +73,8 @@ pub struct Success {
     pub upstream_format: Format,
     pub resp: reqwest::Response,
     pub sent_at: Instant,
+    /// Reasoning level sent upstream, after fitting it to the model.
+    pub reasoning: Option<String>,
 }
 
 pub struct Failure {
@@ -242,6 +244,7 @@ pub async fn attempt_all(
     let rt = state.rt();
     let mut last = Failure { status: 503, message: "tidak ada provider yang tersedia untuk model ini".into() };
     let mut translated: HashMap<String, Result<Value, String>> = HashMap::new();
+    let wanted = if ctx.passthrough_path.is_none() { nr_core::reasoning::requested(client_fmt, client_body) } else { None };
     for cand in cands {
         if let Some(k) = &ctx.key {
             if !k.allows_model(requested, Some(&cand.provider), Some(&cand.model)) {
@@ -289,13 +292,19 @@ pub async fn attempt_all(
             .or_insert_with(|| translate::translate_request(client_fmt, &up_fmt, client_body.clone()).map_err(|e| e.to_string()))
             .clone()
         };
-        let body_up = match body_up {
+        let mut body_up = match body_up {
             Ok(b) => b,
             Err(e) => {
                 attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), status: 501, error: Some(e.clone()), ..Default::default() });
                 last = Failure { status: 501, message: e };
                 continue;
             }
+        };
+        let applied = if systemone { nr_core::reasoning::Applied::Untouched } else { nr_core::reasoning::apply(client_fmt, &up_fmt, wanted.as_deref(), rt.catalog.model_meta(&pdef.id, &cand.model).as_ref(), &mut body_up) };
+        let reasoning_sent = match applied {
+            nr_core::reasoning::Applied::Level { sent, .. } => Some(sent),
+            nr_core::reasoning::Applied::Removed => Some("unsupported".into()),
+            nr_core::reasoning::Applied::Untouched => None,
         };
         let (conns, all_cooling) = ordered_connections(state, &rt, &pdef.id, &cand.model);
         if conns.is_empty() {
@@ -345,7 +354,7 @@ pub async fn attempt_all(
                         state.clear_cooldown(&c.id);
                     }
                     attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), connection_id: conn.as_ref().map(|c| c.id), status: resp.status().as_u16(), latency_ms: sent.elapsed().as_millis() as u64, ..Default::default() });
-                    return Ok(Success { cand: cand.clone(), conn_id: conn.as_ref().map(|c| c.id), upstream_format: up_fmt.clone(), resp, sent_at: sent });
+                    return Ok(Success { cand: cand.clone(), conn_id: conn.as_ref().map(|c| c.id), upstream_format: up_fmt.clone(), resp, sent_at: sent, reasoning: reasoning_sent.clone() });
                 }
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -587,14 +596,21 @@ async fn nonstream_response(state: AppState, ctx: ReqCtx, log: LogRecord, budget
     let out = translate::translate_response(&up_eff, &ctx.client_format, v);
     finalize(&state, &ctx, log, &budgets, Some(&s.cand), usage, extra_cost, 200, Some(raw), None, Some(upstream_ms), Some(upstream_ms)).await;
     let mut r = axum::Json(out).into_response();
-    decorate(&mut r, &ctx, &s.cand);
+    decorate(&mut r, &ctx, &s.cand, s.reasoning.as_deref());
     r
 }
 
 /// Header trace, provider dan model yang menjawab.
-pub fn decorate(r: &mut Response, ctx: &ReqCtx, c: &Candidate) {
+/// Response headers that say which provider, model and reasoning level served the request.
+/// `x-9r-reasoning-effort` is `unsupported` when the model does not reason and the
+/// requested level was dropped.
+pub fn decorate(r: &mut Response, ctx: &ReqCtx, c: &Candidate, reasoning: Option<&str>) {
     let h = r.headers_mut();
-    for (k, v) in [("x-9r-trace-id", ctx.trace_id.clone()), ("x-9r-provider", c.provider.clone()), ("x-9r-model", c.model.clone())] {
+    let mut pairs = vec![("x-9r-trace-id", ctx.trace_id.clone()), ("x-9r-provider", c.provider.clone()), ("x-9r-model", c.model.clone())];
+    if let Some(level) = reasoning {
+        pairs.push(("x-9r-reasoning-effort", level.to_string()));
+    }
+    for (k, v) in pairs {
         if let Ok(val) = HeaderValue::from_str(&v) {
             h.insert(k, val);
         }
@@ -690,6 +706,6 @@ async fn stream_response(state: AppState, ctx: ReqCtx, log: LogRecord, budgets: 
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     r.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
-    decorate(&mut r, &ctx, &s.cand);
+    decorate(&mut r, &ctx, &s.cand, s.reasoning.as_deref());
     r
 }

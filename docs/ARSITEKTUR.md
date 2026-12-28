@@ -58,7 +58,7 @@ Gateway adalah satu biner. Semua state routing yang sering dibaca (katalog, comb
 | `provider_connections` | Akun upstream; API key, access token dan refresh token terenkripsi AES-256-GCM |
 | `provider_nodes`, `custom_models` | Provider kustom (deployment sendiri) dan model kustom |
 | `combos`, `model_aliases`, `disabled_models`, `pricing_overrides`, `settings` | Konfigurasi routing dan harga |
-| `disabled_providers` | Provider yang dimatikan admin: hilang dari semua daftar model dan ditolak di setiap jalur pemanggilan |
+| `provider_state` | Pilihan admin menyalakan atau mematikan provider. Tanpa pilihan, provider nyala bila punya akun aktif atau tidak butuh akun. Provider yang mati hilang dari semua daftar model dan ditolak di setiap jalur pemanggilan |
 | `request_logs` | Satu baris per request: token input/output/cache read/cache write/reasoning, biaya, latensi total, TTFT, latensi upstream, daftar percobaan, header tersamar, body request mentah (JSONB atau teks), body respons, IP, user agent, trace id |
 | `mcp_servers`, `mcp_call_logs` | Server MCP upstream (header/env terenkripsi) dan audit pemanggilan tool |
 | `audit_logs` | Jejak perubahan oleh admin dan peristiwa login, beserta IP |
@@ -136,7 +136,7 @@ Status: **Diporting** = perilaku setara; **Sebagian** = inti ada, detail tertent
 | Log per request (token input/output/cache, body mentah, waktu respons) | `logs.rs`, `pipeline::finalize`, `admin::observe::get_log`, dialog detail di halaman Request logs |
 | Strategi combo tambahan: weighted, cheapest, least-latency | `nr_core::combo` |
 | Peringatan budget via webhook | `alerts.rs` |
-| Provider aktif/nonaktif | Tabel `disabled_providers`, `Runtime::provider_enabled`, `routes_v1::model_ids` (combo dan alias yang hanya menunjuk ke provider mati ikut disembunyikan), `pipeline::attempt_all`, `PUT /admin/api/catalog/providers/{id}/state`, grid kartu di halaman Providers |
+| Provider aktif/nonaktif | Tabel `provider_state` (bawaan: nyala bila punya akun), `Runtime::provider_enabled`, `routes_v1::model_ids` (combo dan alias yang hanya menunjuk ke provider mati ikut disembunyikan), `pipeline::attempt_all`, `PUT /admin/api/catalog/providers/{id}/state`, grid kartu di halaman Providers |
 | Playground | `admin::playground` menjalankan pipeline `/v1` dengan sesi dashboard; budget organisasi dan pengguna berlaku, log memakai user agent `keiko-playground` |
 | Kalkulator token | `nr_core::tokens` (tiktoken `o200k_base`/`cl100k_base`, persis untuk model OpenAI, perkiraan untuk lainnya), `POST /admin/api/tokens/count`, halaman Token calculator |
 | Docs OpenAPI | `openapi.rs`: `GET /openapi.json` (kompatibel OpenAI) dan `/openapi/anthropic.json` dengan base URL dari `PUBLIC_GATEWAY_URL` atau header request, halaman API docs |
@@ -152,3 +152,9 @@ Dijalankan di lingkungan pengembangan dengan PostgreSQL 16 lokal:
 - Ekspor OTLP dicek dengan penerima OTLP/HTTP tiruan: span terkirim dengan atribut `gen_ai.*` dan trace id dari `traceparent` dipertahankan; `/metrics` memuat `nr_requests_total` dan `nr_tokens_total`.
 
 Belum diuji: login dan chat dengan akun ChatGPT sungguhan, provider sungguhan (tanpa API key), alur SSO OIDC dengan IdP sungguhan, server MCP stdio, refresh token OAuth, strategi smart dan fusion terhadap model sungguhan, upstream berformat Gemini dan Responses (hanya translator unitnya yang diuji).
+
+## Metadata model dan reasoning
+
+`catalog/model_meta.json` dibuat oleh `scripts/sync-model-meta.mjs` dari daftar model LiteLLM (`model_prices_and_context_window.json`, MIT). Untuk tiap model katalog isinya context window, batas output, modalitas input dan output, serta level reasoning yang diterima provider. Model dicocokkan dulu di provider yang melayaninya, lalu di listing pembuat modelnya (`via: "maker"`); varian router seperti `-thinking`, `[1m]` atau `-high` memakai data model dasarnya. Yang tidak ada di sumber dibiarkan kosong dan tampil sebagai Unknown. Jalankan ulang skripnya untuk memperbarui data.
+
+`nr_core::reasoning` membaca level yang diminta klien di formatnya sendiri (`reasoning_effort`, `reasoning.effort`, `output_config.effort` atau budget thinking Anthropic, `thinkingConfig` Gemini), menyesuaikannya ke level terdekat yang didukung model, lalu menulisnya di format provider. Model Anthropic yang mendukung effort mendapat `output_config.effort` dan, bila didukung, thinking adaptif. Level yang dikirim tampil di header `x-9r-reasoning-effort`, dan `/v1/models` mencantumkan `context_window`, `max_output_tokens`, `input_modalities`, `output_modalities` dan `reasoning.levels` agar harness bisa memilih level yang tersedia.

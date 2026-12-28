@@ -872,6 +872,90 @@ async fn disabled_provider_is_hidden_and_refused_everywhere() {
     assert_eq!(e.chat(&k, "mockmati/gpt-test", false).await.status(), 200);
 }
 
+/// Provider tanpa akun mati sampai akun pertamanya ditambahkan; pilihan admin, termasuk
+/// mematikan provider yang punya akun, tetap berlaku setelah itu.
+#[tokio::test]
+async fn providers_without_an_account_start_off() {
+    let e = setup().await;
+    e.node("baru", "openai").await;
+    e.node("dimatikan", "openai").await;
+    let state = |cat: &Value, id: &str| cat["providers"].as_array().unwrap().iter().find(|p| p["id"] == id).map(|p| (p["enabled"].as_bool().unwrap(), p["state_set"].as_bool().unwrap())).unwrap();
+    let cat = e.admin_get("/catalog/providers").await;
+    assert_eq!(state(&cat, "baru"), (false, false), "tanpa akun: mati, belum dipilih admin");
+    assert_eq!(state(&cat, "openai"), (false, false));
+    assert_eq!(state(&cat, "llm7").0, cat["providers"].as_array().unwrap().iter().find(|p| p["id"] == "llm7").map(|p| p["auth_type"] == "none").unwrap(), "provider tanpa kunci nyala sendiri");
+
+    assert_eq!(e.put(&e.admin, "/catalog/providers/dimatikan/state", json!({"enabled": false})).await.status(), 200);
+    e.conn("baru", "k1", 1).await;
+    e.conn("dimatikan", "k2", 1).await;
+    let cat = e.admin_get("/catalog/providers").await;
+    assert_eq!(state(&cat, "baru"), (true, false), "akun pertama menyalakan provider");
+    assert_eq!(state(&cat, "dimatikan"), (false, true), "pilihan admin tetap berlaku setelah akun ditambahkan");
+
+    e.admin_post("/custom-models", json!({"provider_id": "baru", "model_id": "gpt-test"})).await;
+    e.admin_post("/custom-models", json!({"provider_id": "dimatikan", "model_id": "gpt-test"})).await;
+    let k = e.key(json!({})).await;
+    let ids = e.model_ids(&k).await;
+    assert!(ids.contains(&"baru/gpt-test".to_string()) && !ids.iter().any(|m| m.starts_with("dimatikan/")), "{ids:?}");
+    assert_eq!(e.chat(&k, "dimatikan/gpt-test", false).await.status(), 403);
+
+    assert_eq!(e.put(&e.admin, "/catalog/providers/openai/state", json!({"enabled": true})).await.status(), 200);
+    assert_eq!(state(&e.admin_get("/catalog/providers").await, "openai"), (true, true), "admin boleh menyalakan provider tanpa akun");
+}
+
+/// `/v1/models` membawa context, modalitas dan level reasoning dari metadata, dan level
+/// yang diminta klien disesuaikan dengan yang didukung model di format provider.
+#[tokio::test]
+async fn model_metadata_and_reasoning_levels_follow_the_model() {
+    let e = setup().await;
+    e.node("oa", "openai").await;
+    e.node("an", "claude").await;
+    e.conn("oa", "k-oa", 1).await;
+    e.conn("an", "k-an", 1).await;
+    for (p, m) in [("oa", "gpt-6.3-astra"), ("oa", "gpt-6-luna"), ("an", "claude-opus-4-7"), ("oa", "model-buatan-sendiri")] {
+        e.admin_post("/custom-models", json!({"provider_id": p, "model_id": m})).await;
+    }
+    let k = e.key(json!({})).await;
+    let list: Value = e.http.get(format!("{}/v1/models", e.gw)).bearer_auth(&k).send().await.unwrap().json().await.unwrap();
+    let card = |id: &str| list["data"].as_array().unwrap().iter().find(|m| m["id"] == id).cloned().unwrap();
+    let astra = card("oa/gpt-6.3-astra");
+    assert!(astra["context_window"].as_i64().unwrap() > 100_000, "{astra}");
+    assert!(astra["input_modalities"].as_array().unwrap().contains(&json!("image")));
+    assert_eq!(astra["reasoning"]["supported"], true);
+    assert!(!astra["reasoning"]["levels"].as_array().unwrap().contains(&json!("none")));
+    assert_eq!(card("oa/gpt-6-luna")["reasoning"]["can_disable"], true);
+    let own = card("oa/model-buatan-sendiri");
+    assert!(own.get("context_window").is_none() && own.get("reasoning").is_none(), "tanpa data tetap kosong: {own}");
+
+    let ask = |model: &str, effort: &str| {
+        let (http, url, k) = (e.http.clone(), format!("{}/v1/chat/completions", e.gw), k.clone());
+        let body = json!({"model": model, "reasoning_effort": effort, "messages": [{"role": "user", "content": "x"}]});
+        async move { http.post(url).bearer_auth(k).json(&body).send().await.unwrap() }
+    };
+    let last = |key: &str| e.mock_state.bodies.lock().unwrap().iter().rev().find(|b| b.0 == key).map(|b| b.1.clone()).unwrap();
+
+    let r = ask("oa/gpt-6.3-astra", "none").await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-9r-reasoning-effort"], "low", "model yang tak bisa mati memakai level terendahnya");
+    assert_eq!(last("k-oa")["reasoning_effort"], "low");
+    let r = ask("oa/gpt-6-luna", "none").await;
+    assert_eq!(r.headers()["x-9r-reasoning-effort"], "none");
+    assert_eq!(last("k-oa")["reasoning_effort"], "none");
+
+    let r = ask("an/claude-opus-4-7", "minimal").await;
+    assert_eq!(r.status(), 200);
+    let sent = last("k-an");
+    assert_eq!(sent["output_config"]["effort"], "low", "{sent}");
+    assert_eq!(sent["thinking"]["type"], "adaptive");
+
+    let r = e.http.post(format!("{}/v1/messages", e.gw)).bearer_auth(&k).json(&json!({"model": "oa/gpt-6.3-astra", "max_tokens": 64, "output_config": {"effort": "max"}, "messages": [{"role": "user", "content": "x"}]})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(last("k-oa")["reasoning_effort"], "max", "effort Anthropic sampai ke provider OpenAI");
+
+    let r = ask("oa/model-buatan-sendiri", "high").await;
+    assert_eq!(r.headers()["x-9r-reasoning-effort"], "high", "model tanpa data meneruskan level apa adanya");
+}
+
 #[tokio::test]
 async fn playground_uses_the_session_budgets_and_logs() {
     let e = setup().await;

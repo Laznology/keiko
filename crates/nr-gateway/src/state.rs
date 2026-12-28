@@ -135,8 +135,9 @@ pub struct Runtime {
     pub aliases: HashMap<String, String>,
     pub combos: HashMap<String, ComboDef>,
     pub disabled: HashSet<(String, String)>,
-    /// Provider yang dimatikan admin: modelnya tidak didaftar dan tidak dipanggil.
-    pub disabled_providers: HashSet<String>,
+    /// Pilihan admin per provider (`true` nyala, `false` mati). Provider tanpa pilihan
+    /// mengikuti bawaan: nyala bila punya akun atau tidak butuh akun.
+    pub provider_overrides: HashMap<String, bool>,
     pub settings: Settings,
     pub connections: HashMap<String, Vec<Connection>>,
 }
@@ -148,10 +149,17 @@ impl Runtime {
     pub fn combo_members(&self) -> HashMap<String, Vec<String>> {
         self.combos.iter().map(|(k, v)| (k.clone(), v.models.clone())).collect()
     }
-    /// `false` bila admin mematikan provider ini. `id` boleh id kanonik atau aliasnya.
+    /// Apakah provider dipakai. Pilihan admin menang; tanpa pilihan, provider nyala bila
+    /// punya akun aktif atau tidak butuh akun, jadi provider kosong tidak ikut di daftar
+    /// model. `id` boleh id kanonik atau aliasnya.
     pub fn provider_enabled(&self, id: &str) -> bool {
         let canonical = self.catalog.get(id).map(|p| p.id.as_str()).unwrap_or(id);
-        !self.disabled_providers.contains(canonical)
+        self.provider_overrides.get(canonical).copied().unwrap_or_else(|| self.provider_has_access(canonical))
+    }
+
+    /// Nyala atau mati bila admin belum memilih.
+    pub fn provider_has_access(&self, id: &str) -> bool {
+        self.connections.get(id).is_some_and(|c| !c.is_empty()) || self.catalog.get(id).is_some_and(|p| p.auth_type == "none")
     }
 }
 
@@ -274,7 +282,7 @@ pub async fn load_runtime(db: &PgPool, crypto: &Crypto) -> anyhow::Result<Runtim
     }
     let cms: Vec<CustomModelRow> = sqlx::query_as("SELECT provider_id, model_id, display_name, kind, context_window FROM custom_models").fetch_all(db).await?;
     for m in cms {
-        catalog.add_custom_model(&m.provider_id, ModelDef { name: if m.display_name.is_empty() { m.model_id.clone() } else { m.display_name }, id: m.model_id, kind: m.kind, context_window: m.context_window, custom: true });
+        catalog.add_custom_model(&m.provider_id, ModelDef { name: if m.display_name.is_empty() { m.model_id.clone() } else { m.display_name }, id: m.model_id, kind: m.kind, context_window: m.context_window, custom: true, meta: None });
     }
     let mut pricing = PricingTable::embedded();
     let prices: Vec<PriceRow> = sqlx::query_as("SELECT provider_id, model_id, input, output, cached, reasoning, cache_creation FROM pricing_overrides").fetch_all(db).await?;
@@ -284,7 +292,7 @@ pub async fn load_runtime(db: &PgPool, crypto: &Crypto) -> anyhow::Result<Runtim
     let aliases: Vec<(String, String)> = sqlx::query_as("SELECT alias, target FROM model_aliases").fetch_all(db).await?;
     let combos: Vec<ComboRow> = sqlx::query_as("SELECT name, strategy, models, config FROM combos").fetch_all(db).await?;
     let disabled: Vec<(String, String)> = sqlx::query_as("SELECT provider_id, model_id FROM disabled_models").fetch_all(db).await?;
-    let disabled_providers: Vec<(String,)> = sqlx::query_as("SELECT provider_id FROM disabled_providers").fetch_all(db).await?;
+    let provider_state: Vec<(String, bool)> = sqlx::query_as("SELECT provider_id, enabled FROM provider_state").fetch_all(db).await?;
     let conns: Vec<ConnRow> = sqlx::query_as(
         "SELECT id, provider_id, name, auth_type, secret_enc, refresh_token_enc, token_expires_at, oauth_token_url, oauth_client_id, base_url_override, extra_headers, proxy_url, priority FROM provider_connections WHERE is_active ORDER BY priority ASC, created_at ASC",
     )
@@ -309,7 +317,7 @@ pub async fn load_runtime(db: &PgPool, crypto: &Crypto) -> anyhow::Result<Runtim
             priority: c.priority,
         });
     }
-    let disabled_providers: HashSet<String> = disabled_providers.into_iter().map(|(p,)| catalog.get(&p).map(|d| d.id.clone()).unwrap_or(p)).collect();
+    let provider_overrides: HashMap<String, bool> = provider_state.into_iter().map(|(p, on)| (catalog.get(&p).map(|d| d.id.clone()).unwrap_or(p), on)).collect();
     Ok(Runtime {
         catalog,
         pricing,
@@ -319,7 +327,7 @@ pub async fn load_runtime(db: &PgPool, crypto: &Crypto) -> anyhow::Result<Runtim
             .map(|c| (c.name.clone(), ComboDef { name: c.name, strategy: Strategy::parse(&c.strategy), models: c.models, config: c.config }))
             .collect(),
         disabled: disabled.into_iter().collect(),
-        disabled_providers,
+        provider_overrides,
         settings: load_settings(db).await?,
         connections,
     })
