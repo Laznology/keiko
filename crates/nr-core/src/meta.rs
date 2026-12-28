@@ -156,7 +156,9 @@ mod tests {
     fn embedded_table_fills_codex_context() {
         let t = MetaTable::embedded();
         let m = t.exact("codex", "gpt-6.3-astra").expect("codex model listed");
-        assert!(m.context.unwrap_or(0) > 100_000);
+        assert_eq!(m.context, Some(272_000), "Codex list: context_window");
+        assert_eq!(t.exact("codex", "gpt-6.3-astra[1m]").and_then(|m| m.context), Some(872_000), "Codex list: max_context_window");
+        assert!(m.src.as_deref().is_some_and(|s| s.starts_with("codex-models:")));
         assert!(m.reasoning.as_ref().is_some_and(|r| r.levels.contains(&"high".to_string())));
         assert!(t.by_family("my-router/gpt-6.3-astra-thinking").is_some());
     }

@@ -12,6 +12,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -156,17 +157,30 @@ fn is_lite(body: &Value) -> bool {
     body.get("model").and_then(|m| m.as_str()).is_some_and(|m| LITE_MODELS.contains(&m)) && !has_web_search(body)
 }
 
+static META: LazyLock<nr_core::meta::MetaTable> = LazyLock::new(nr_core::meta::MetaTable::embedded);
+
+/// `true` bila daftar model Codex dari OpenAI (`codex-rs/models-manager/models.json`)
+/// mencantumkan `max` untuk model ini. Model yang tidak ada di daftar itu memakai aturan
+/// lama: `max` hanya untuk model lite.
+fn codex_lists_max(model: &str) -> bool {
+    [model, upstream_model(model)].iter().filter_map(|m| META.exact(PROVIDER, m)).any(|m| {
+        m.src.as_deref().is_some_and(|s| s.starts_with("codex-models:")) && m.reasoning.as_ref().is_some_and(|r| r.levels.iter().any(|l| l == "max"))
+    })
+}
+
 /// Level reasoning yang benar-benar sampai ke backend Codex untuk model ini, dari level
 /// yang diterima model menurut metadata. Ini aturan yang sama dengan [`prepare`] pada
 /// permintaan tanpa pencarian web: model lite tidak bisa `none` atau `minimal` (jadi
-/// `low`), model lain tidak bisa `max` (jadi `xhigh`).
+/// `low`), dan `max` menjadi `xhigh` untuk model yang tidak lite dan tidak tercantum
+/// menerima `max` di daftar model Codex.
 pub fn accepted_levels(model: &str, levels: &[String]) -> Vec<String> {
     let lite = LITE_MODELS.contains(&upstream_model(model));
+    let takes_max = lite || codex_lists_max(model);
     let mut out: Vec<String> = levels
         .iter()
         .map(|l| match l.as_str() {
             "none" | "minimal" if lite => "low".to_string(),
-            "max" if !lite => "xhigh".to_string(),
+            "max" if !takes_max => "xhigh".to_string(),
             l => l.to_string(),
         })
         .collect();
@@ -212,7 +226,7 @@ pub fn prepare(model: &str, mut body: Value) -> Value {
     let effort = body.pointer("/reasoning/effort").or_else(|| body.get("reasoning_effort")).and_then(|v| v.as_str()).unwrap_or("medium");
     let effort = match effort {
         "none" | "minimal" if lite => "low",
-        "max" if !lite => "xhigh",
+        "max" if !lite && !codex_lists_max(model) => "xhigh",
         e => e,
     }
     .to_string();
@@ -302,11 +316,13 @@ mod tests {
     fn listed_levels_match_what_prepare_sends() {
         let all: Vec<String> = ["none", "low", "medium", "high", "xhigh", "max"].iter().map(|s| s.to_string()).collect();
         assert_eq!(accepted_levels("gpt-6.3-astra[1m]", &all), ["low", "medium", "high", "xhigh", "max"]);
-        assert_eq!(accepted_levels("gpt-5.5", &all), ["none", "low", "medium", "high", "xhigh"]);
-        for (model, level) in [("gpt-6.3-astra", "none"), ("gpt-5.5", "max"), ("gpt-5.5", "xhigh"), ("gpt-6-luna", "max")] {
+        assert_eq!(accepted_levels("gpt-6-astra", &all), ["none", "low", "medium", "high", "xhigh", "max"], "daftar Codex mencantumkan max untuk gpt-6-astra");
+        assert_eq!(accepted_levels("gpt-5.5", &all), ["none", "low", "medium", "high", "xhigh"], "model di luar daftar Codex memakai aturan lama");
+        for (model, level) in [("gpt-6.3-astra", "none"), ("gpt-5.5", "max"), ("gpt-5.5", "xhigh"), ("gpt-6-luna", "max"), ("gpt-6-astra[1m]", "max")] {
             let b = prepare(model, json!({"reasoning": {"effort": level}, "input": "x"}));
             let sent = b["reasoning"]["effort"].as_str().unwrap().to_string();
             assert!(accepted_levels(model, &all).contains(&sent), "{model} {level} -> {sent}");
         }
+        assert_eq!(prepare("gpt-6-astra", json!({"reasoning": {"effort": "max"}, "input": "x"}))["reasoning"]["effort"], "max");
     }
 }

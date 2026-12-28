@@ -204,7 +204,8 @@ pub fn model_card(rt: &crate::state::Runtime, id: &str, owner: &str) -> Value {
     use nr_core::model::{resolve, Resolved};
     let mut card = json!({"id": id, "object": "model", "created": 0, "owned_by": owner});
     let Resolved::Direct { provider, model } = resolve(id, &rt.catalog, &rt.aliases, &rt.combo_names()) else { return card };
-    let def = rt.catalog.get(&provider).and_then(|p| p.models.iter().find(|m| m.id == model));
+    let listed = id.split_once('/').map(|(_, m)| m).unwrap_or(id);
+    let def = rt.catalog.get(&provider).and_then(|p| p.models.iter().find(|m| m.id == listed).or_else(|| p.models.iter().find(|m| m.id == model)));
     let meta = def.and_then(|m| m.meta.clone()).or_else(|| rt.catalog.model_meta(&provider, &model));
     if let Some(ctx) = def.and_then(|m| m.context()).or_else(|| meta.as_ref().and_then(|m| m.context)) {
         card["context_window"] = json!(ctx);

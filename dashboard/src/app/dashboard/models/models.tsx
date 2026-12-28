@@ -148,7 +148,11 @@ export function Models() {
           <a href={models.data.meta_source.url} target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">
             LiteLLM&apos;s model list
           </a>
-          , synced {models.data.meta_source.synced_at}. Unknown means the list has no value for that model. A context with ≈ is the model maker&apos;s figure.
+          , and for models from the ChatGPT sign-in from{" "}
+          <a href="https://github.com/openai/codex/blob/main/codex-rs/models-manager/models.json" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">
+            OpenAI&apos;s Codex model list
+          </a>
+          , synced {models.data.meta_source.synced_at}. Unknown means the source has no value for that model. A context with ≈ is the model maker&apos;s figure.
         </p>
       )}
       {total > PAGE && (

@@ -701,16 +701,27 @@ async fn chatgpt_sign_in_then_chat_through_codex() {
     let text = e.chat(&k, "cx/gpt-5.6-sol", true).await.text().await.unwrap();
     assert!(text.contains("Halo dari Codex") && text.contains("[DONE]"), "{text}");
 
-    let r = e.http.post(format!("{}/v1/chat/completions", e.gw)).bearer_auth(&k).json(&json!({"model": "cx/gpt-6-astra", "reasoning_effort": "max", "messages": [{"role": "user", "content": "x"}]})).send().await.unwrap();
+    let ask = |model: &str, effort: &str| {
+        let (http, url, k) = (e.http.clone(), format!("{}/v1/chat/completions", e.gw), k.clone());
+        let body = json!({"model": model, "reasoning_effort": effort, "messages": [{"role": "user", "content": "x"}]});
+        async move { http.post(url).bearer_auth(k).json(&body).send().await.unwrap() }
+    };
+    let sent_effort = |slug: &str| e.mock_state.bodies.lock().unwrap().iter().rev().find(|b| b.1["model"] == slug).map(|b| b.1["reasoning"]["effort"].clone()).unwrap();
+    let r = ask("cx/gpt-6-astra", "max").await;
     assert_eq!(r.status(), 200);
-    assert_eq!(r.headers()["x-9r-reasoning-effort"], "xhigh", "header melaporkan level yang benar-benar dikirim ke Codex");
-    let sent = e.mock_state.bodies.lock().unwrap().iter().rev().find(|b| b.1["model"] == "gpt-6-astra").map(|b| b.1.clone()).unwrap();
-    assert_eq!(sent["reasoning"]["effort"], "xhigh");
+    assert_eq!(r.headers()["x-9r-reasoning-effort"], "max", "daftar model Codex mencantumkan max untuk gpt-6-astra");
+    assert_eq!(sent_effort("gpt-6-astra"), "max");
+    let r = ask("cx/gpt-6.3-astra", "none").await;
+    assert_eq!(r.headers()["x-9r-reasoning-effort"], "low", "header melaporkan level yang benar-benar dikirim ke Codex");
+    assert_eq!(sent_effort("gpt-6.3-astra"), "low");
     let list: Value = e.http.get(format!("{}/v1/models", e.gw)).bearer_auth(&k).send().await.unwrap().json().await.unwrap();
-    let levels = |id: &str| list["data"].as_array().unwrap().iter().find(|m| m["id"] == id).map(|m| m["reasoning"]["levels"].clone()).unwrap();
-    assert!(!levels("cx/gpt-6-astra").as_array().unwrap().contains(&json!("max")), "{}", levels("cx/gpt-6-astra"));
-    let lite = levels("cx/gpt-6.3-astra");
-    assert!(lite.as_array().unwrap().contains(&json!("max")) && !lite.as_array().unwrap().contains(&json!("none")), "{lite}");
+    let card = |id: &str| list["data"].as_array().unwrap().iter().find(|m| m["id"] == id).cloned().unwrap();
+    assert_eq!(card("cx/gpt-6-astra")["context_window"], 272_000, "context paket ChatGPT, bukan angka API");
+    assert_eq!(card("cx/gpt-6-astra[1m]")["context_window"], 872_000);
+    assert_eq!(card("cx/gpt-6.2-sol")["context_window"], 500_000);
+    assert_eq!(card("cx/gpt-6.3-astra")["input_modalities"], json!(["text", "image", "audio"]));
+    let levels = card("cx/gpt-6.3-astra")["reasoning"]["levels"].clone();
+    assert_eq!(levels, json!(["low", "medium", "high", "xhigh", "max"]), "tanpa ultra dan persistent, yang hanya mode di klien Codex");
 
     let again: Value = e.chatgpt("ac_ok", json!({"connection_id": id})).await.json().await.unwrap();
     assert_eq!(again["id"], id);

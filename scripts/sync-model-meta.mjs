@@ -7,14 +7,22 @@
  * actually serves it, then under the company that makes it. A value that the list
  * does not have stays empty, so the dashboard shows it as unknown instead of a guess.
  *
- * Usage: node scripts/sync-model-meta.mjs [path-or-url-of-litellm-json]
+ * Models served through the ChatGPT sign-in (provider `codex`) use OpenAI's own Codex
+ * model list instead (Apache-2.0): the ChatGPT plan's context window, the `[1m]`
+ * variant's larger window, input modalities and the reasoning levels the Codex backend
+ * accepts. Codex's client-side modes `ultra` and `persistent` are left out, because the
+ * Codex client turns them into another level or setting before it sends a request.
+ *
+ * Usage: node scripts/sync-model-meta.mjs [litellm-json] [codex-models-json]
  */
 import fs from "node:fs";
 import path from "node:path";
 
 const SOURCE_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+const CODEX_URL = "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json";
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const arg = process.argv[2] ?? SOURCE_URL;
+const codexArg = process.argv[3] ?? CODEX_URL;
 
 /** Keiko provider id → LiteLLM provider names that serve the same models, best first. */
 const SERVED_BY = {
@@ -168,7 +176,38 @@ function record(key, v, exact) {
   return m;
 }
 
-const raw = arg.startsWith("http") ? await (await fetch(arg)).text() : fs.readFileSync(arg, "utf8");
+const read = async (src) => (src.startsWith("http") ? await (await fetch(src)).text() : fs.readFileSync(src, "utf8"));
+const raw = await read(arg);
+const codexModels = new Map(JSON.parse(await read(codexArg)).models.map((m) => [m.slug, m]));
+
+/** Model name the Codex backend receives, as `upstream_model` in `codex.rs` derives it. */
+function codexSlug(id) {
+  const m = id.replace(/\[1m\]$/, "");
+  return m === "codex-auto-review" ? m : m.replace(/-review$/, "");
+}
+
+/**
+ * Record from the Codex model list: `context_window` for the plain model and
+ * `max_context_window` for the `[1m]` variant. Codex counts room for the answer inside
+ * this window. The output limit, which the list does not give, comes from `fallback`.
+ */
+function codexRecord(id, fallback) {
+  const c = codexModels.get(codexSlug(id));
+  if (!c) return null;
+  const extended = id.endsWith("[1m]");
+  const m = { src: `codex-models:${c.slug}` };
+  const ctx = extended ? (c.max_context_window ?? c.context_window) : c.context_window;
+  if (Number.isFinite(ctx)) m.context = ctx;
+  if (Number.isFinite(fallback?.max_output)) m.max_output = fallback.max_output;
+  if (c.input_modalities?.length) m.input = [...c.input_modalities];
+  m.output = ["text"];
+  const levels = ORDER.filter((l) => (c.supported_reasoning_levels ?? []).some((x) => x.effort === l));
+  if (levels.length) {
+    m.reasoning = { levels };
+    if (ORDER.includes(c.default_reasoning_level)) m.reasoning.default = c.default_reasoning_level;
+  }
+  return m;
+}
 const data = JSON.parse(raw);
 delete data.sample_spec;
 
@@ -212,9 +251,21 @@ const models = {};
 let total = 0;
 let found = 0;
 let exact = 0;
+let fromCodex = 0;
 for (const p of providers) {
   for (const m of p.models) {
     total += 1;
+    if (p.id === "codex") {
+      const hit = match(p.id, m.id);
+      const rec = codexRecord(m.id, hit ? record(hit[0], data[hit[0]], hit[1]) : null);
+      if (rec) {
+        found += 1;
+        exact += 1;
+        fromCodex += 1;
+        models[`${p.id}/${m.id}`] = rec;
+        continue;
+      }
+    }
     const hit = match(p.id, m.id);
     if (!hit) continue;
     found += 1;
@@ -230,7 +281,8 @@ for (const [f, { key }] of [...makers].sort(([a], [b]) => a.localeCompare(b))) f
 
 const out = {
   source: { name: "LiteLLM model_prices_and_context_window.json", url: SOURCE_URL, license: "MIT", synced_at: new Date().toISOString().slice(0, 10) },
-  stats: { catalog_models: total, matched: found, matched_at_provider: exact, unknown: total - found },
+  codex_source: { name: "OpenAI Codex models.json", url: CODEX_URL, license: "Apache-2.0" },
+  stats: { catalog_models: total, matched: found, matched_at_provider: exact, from_codex_list: fromCodex, unknown: total - found },
   models,
   families,
 };

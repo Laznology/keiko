@@ -105,8 +105,11 @@ export function Reasoning({ meta }: { meta?: ModelMeta | null }) {
 export function Context({ value, meta }: { value: number | null; meta?: ModelMeta | null }) {
   if (!value) return unknown;
   const maker = meta?.via === "maker";
-  const from = meta?.context === value && meta?.src ? `From the metadata source, entry ${meta.src}.` : "Set on this model.";
-  const detail = maker ? `${from} This is the model maker's limit; this provider may allow less.` : from;
+  const codex = meta?.src?.startsWith("codex-models:");
+  const fromSource = meta?.context === value && meta?.src;
+  let detail = !fromSource ? "Set on this model." : codex ? "From OpenAI's Codex model list for the ChatGPT plan. The window also holds the answer, so the prompt gets a little less." : `From LiteLLM's model list, entry ${meta?.src}.`;
+  if (fromSource && maker) detail += " This is the model maker's limit; this provider may allow less.";
+  if (fromSource && !codex && meta?.max_output) detail += ` Up to ${num(meta.max_output)} output tokens.`;
   return (
     <Tooltip>
       <TooltipTrigger asChild>

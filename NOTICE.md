@@ -13,3 +13,4 @@ Data yang diturunkan dari repo asli (commit `e6214d7`, v0.6.5):
 Ekstraksi dilakukan secara statis oleh `scripts/extract-catalog.mjs` (parse AST dengan acorn, hanya literal yang dievaluasi). Pemberitahuan hak cipta MIT asli disertakan di `LICENSE`.
 
 `catalog/model_meta.json` diturunkan dari [LiteLLM](https://github.com/BerriAI/litellm) `model_prices_and_context_window.json` (lisensi MIT, hak cipta Berri AI) oleh `scripts/sync-model-meta.mjs`.
+Untuk model provider `codex` (login ChatGPT), context window, modalitas input dan level reasoning diambil dari [OpenAI Codex](https://github.com/openai/codex) `codex-rs/models-manager/models.json` (lisensi Apache-2.0, hak cipta OpenAI).
