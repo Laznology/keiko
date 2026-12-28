@@ -148,11 +148,28 @@ async fn mock_systemone(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value
     Json(json!({"answers": {"butuh_kode": true}, "model": b["model"], "usage": {"input_tokens": 12, "output_tokens": 3}})).into_response()
 }
 
+async fn mock_model_list(h: HeaderMap, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Response {
+    if bearer(&h) == "import-openai" {
+        return Json(json!({"data": [{"id": "org/model-a"}, {"id": "model-b"}, {"id": "model-b"}]})).into_response();
+    }
+    if h.get("x-api-key").and_then(|v| v.to_str().ok()) == Some("import-claude")
+        && h.get("anthropic-version").and_then(|v| v.to_str().ok()) == Some("2023-06-01")
+    {
+        return match q.get("after_id").map(String::as_str) {
+            None => Json(json!({"data": [{"id": "claude-a", "display_name": "Claude A"}], "has_more": true, "last_id": "claude-a"})).into_response(),
+            Some("claude-a") => Json(json!({"data": [{"id": "claude-b", "display_name": "Claude B"}], "has_more": false})).into_response(),
+            _ => StatusCode::BAD_REQUEST.into_response(),
+        };
+    }
+    StatusCode::UNAUTHORIZED.into_response()
+}
+
 async fn spawn_mock() -> (String, Mock) {
     let m = Mock::default();
     let app = Router::new()
         .route("/v1/chat/completions", post(mock_openai))
         .route("/v1/messages", post(mock_claude))
+        .route("/v1/models", axum::routing::get(mock_model_list))
         .route("/v1/embeddings", post(mock_embeddings))
         .route("/mcp", post(mock_mcp))
         .route("/oauth/token", post(mock_openai_token))
@@ -727,6 +744,36 @@ async fn models_listing_and_health() {
     let cat = e.admin_get("/catalog/providers").await;
     assert!(cat["providers"].as_array().unwrap().len() >= 35);
     assert!(cat["total_models"].as_u64().unwrap() > 1000);
+}
+
+#[tokio::test]
+async fn custom_provider_imports_all_models_and_routes_with_saved_key() {
+    let e = setup().await;
+    let k = e.key(json!({})).await;
+    for (prefix, format, key, base, models) in [
+        ("Custom-OA", "openai", "import-openai", e.mock.clone(), ["org/model-a", "model-b"]),
+        ("Custom-Ant", "claude", "import-claude", format!("{}/v1/models", e.mock), ["claude-a", "claude-b"]),
+    ] {
+        let id = prefix.to_lowercase();
+        let mut req = json!({"id": prefix, "name": prefix, "format": format, "base_url": base, "api_key": "wrong"});
+        let rejected = e.http.post(format!("{}/admin/api/provider-nodes", e.gw)).bearer_auth(&e.admin).json(&req).send().await.unwrap();
+        assert_eq!(rejected.status(), 400);
+        assert!(rejected.text().await.unwrap().contains("HTTP 401"));
+        assert!(!e.admin_get("/provider-nodes").await.as_array().unwrap().iter().any(|p| p["id"] == id));
+        assert!(!e.admin_get("/connections").await.as_array().unwrap().iter().any(|p| p["provider_id"] == id));
+        req["api_key"] = json!(key);
+        let result = e.admin_post("/provider-nodes", req).await;
+        assert_eq!(result, json!({"id": id, "imported": 2}));
+        let listing = e.admin_get(&format!("/catalog/models?provider={id}&connected=true")).await;
+        assert_eq!(listing["total"], 2);
+        for model in models {
+            let public_id = format!("{id}/{model}");
+            assert!(listing["models"].as_array().unwrap().iter().any(|m| m["id"] == public_id));
+            let response = e.chat(&k, &public_id, false).await;
+            assert_eq!(response.status(), 200, "{public_id}");
+            assert!(e.mock_state.bodies.lock().unwrap().iter().any(|(sent_key, body)| sent_key == key && body["model"] == model));
+        }
+    }
 }
 
 #[tokio::test]

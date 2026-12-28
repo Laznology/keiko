@@ -410,8 +410,87 @@ pub async fn list_nodes(State(s): State<AppState>, _a: Admin) -> Result<Json<Vec
     Ok(Json(sqlx::query_as::<_, NodeRow>("SELECT id, name, format, base_url, headers FROM provider_nodes ORDER BY id").fetch_all(&s.db).await?))
 }
 
-pub async fn create_node(State(s): State<AppState>, a: Admin, Json(r): Json<NodeRow>) -> Result<Json<Value>, ApiError> {
+#[derive(Deserialize)]
+pub struct NewNode {
+    #[serde(flatten)]
+    node: NodeRow,
+    api_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ModelPage {
+    data: Vec<DiscoveredModel>,
+    #[serde(default)]
+    has_more: bool,
+    last_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DiscoveredModel {
+    id: String,
+    display_name: Option<String>,
+}
+
+async fn discover_models(base: &str, format: &nr_core::Format, key: &str) -> Result<HashMap<String, String>, ApiError> {
+    const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+    let endpoint = executor::endpoint_url(base, format, "", false);
+    let suffix = if *format == nr_core::Format::Claude { "/messages" } else { "/chat/completions" };
+    let url = format!("{}/models", endpoint.strip_suffix(suffix).unwrap_or(&endpoint));
+    // Never forward an API key (including x-api-key) to a redirect target.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|_| ApiError::bad("Could not create the provider discovery client."))?;
+    let mut models = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = None::<String>;
+    let mut remaining_bytes = 16 * 1024 * 1024;
+    for _ in 0..100 {
+        let mut request = client.get(&url);
+        request = if *format == nr_core::Format::Claude {
+            request.header("x-api-key", key).header("anthropic-version", "2023-06-01")
+        } else {
+            request.bearer_auth(key)
+        };
+        if let Some(after) = cursor.as_deref() {
+            request = request.query(&[("after_id", after)]);
+        }
+        let network = |_| ApiError::bad("The gateway could not read /models. Check the base URL and network access.");
+        let mut response = request.send().await.map_err(network)?;
+        if !response.status().is_success() {
+            return Err(ApiError::bad(format!("/models returned HTTP {}. Check the API key and base URL.", response.status().as_u16())));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(network)? {
+            if chunk.len() > remaining_bytes.min(MAX_PAGE_BYTES - body.len()) {
+                return Err(ApiError::bad("The /models response is too large to import."));
+            }
+            remaining_bytes -= chunk.len();
+            body.extend_from_slice(&chunk);
+        }
+        let page: ModelPage = serde_json::from_slice(&body).map_err(|_| ApiError::bad("/models did not return a valid model list."))?;
+        for model in page.data {
+            if model.id.trim().is_empty() || model.id.contains('\0') {
+                return Err(ApiError::bad("/models returned an invalid model ID."));
+            }
+            let name = model.display_name.unwrap_or_default().replace('\0', "");
+            models.entry(model.id).or_insert(name);
+        }
+        if models.len() > 10_000 {
+            return Err(ApiError::bad("The provider lists more than 10,000 models."));
+        }
+        if !page.has_more {
+            return if models.is_empty() { Err(ApiError::bad("The provider returned no models.")) } else { Ok(models) };
+        }
+        cursor = Some(page.last_id.filter(|id| !id.is_empty() && seen.insert(id.clone())).ok_or_else(|| ApiError::bad("/models returned an invalid pagination cursor."))?);
+    }
+    Err(ApiError::bad("The provider returned more than 100 model pages."))
+}
+
+pub async fn create_node(State(s): State<AppState>, a: Admin, Json(req): Json<NewNode>) -> Result<Json<Value>, ApiError> {
     a.require(Role::Admin)?;
+    let mut r = req.node;
     let id = r.id.trim().to_lowercase();
     if id.is_empty() || id.contains('/') {
         return Err(ApiError::bad("prefix tidak boleh kosong atau berisi '/'"));
@@ -419,17 +498,65 @@ pub async fn create_node(State(s): State<AppState>, a: Admin, Json(r): Json<Node
     if s.rt().catalog.get(&id).map(|p| !p.custom).unwrap_or(false) {
         return Err(ApiError::bad("prefix sudah dipakai provider bawaan"));
     }
+    let models = if let Some(key) = req.api_key.as_deref() {
+        let key = key.trim();
+        r.name = r.name.trim().to_owned();
+        if key.is_empty() || r.name.is_empty() {
+            return Err(ApiError::bad("Enter a provider name and API key."));
+        }
+        if !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+            return Err(ApiError::bad("Use only letters, numbers, hyphens or underscores in the prefix."));
+        }
+        if s.rt().catalog.get(&id).is_some() {
+            return Err(ApiError::bad("That prefix is already in use."));
+        }
+        let format = match r.format.as_str() {
+            "openai" => nr_core::Format::Openai,
+            "claude" => nr_core::Format::Claude,
+            _ => return Err(ApiError::bad("Model import supports OpenAI-compatible and Anthropic APIs.")),
+        };
+        let mut url = reqwest::Url::parse(r.base_url.trim()).map_err(|_| ApiError::bad("Enter a valid HTTP or HTTPS base URL."))?;
+        if !matches!(url.scheme(), "http" | "https") || !url.has_host() || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+            return Err(ApiError::bad("Use an HTTP or HTTPS base URL without credentials, query parameters or a fragment."));
+        }
+        let path = url.path().trim_end_matches('/');
+        let path = path.strip_suffix("/models").unwrap_or(path);
+        if path.is_empty() {
+            url.set_path("/v1");
+        } else if path != url.path() {
+            let path = path.to_owned();
+            url.set_path(&path);
+        }
+        r.base_url = url.into();
+        let discovered = tokio::time::timeout(std::time::Duration::from_secs(30), discover_models(&r.base_url, &format, key))
+            .await.map_err(|_| ApiError::bad("Fetching the provider's model list took too long."))??;
+        Some((s.crypto.encrypt(key), discovered))
+    } else {
+        None
+    };
+    let mut tx = s.db.begin().await?;
     sqlx::query("INSERT INTO provider_nodes (id, name, format, base_url, headers) VALUES ($1,$2,$3,$4,$5)")
         .bind(&id)
         .bind(&r.name)
         .bind(&r.format)
         .bind(&r.base_url)
-        .bind(if r.headers.is_null() { json!({}) } else { r.headers.clone() })
-        .execute(&s.db)
+        .bind(if r.headers.is_null() { json!({}) } else { r.headers })
+        .execute(&mut *tx)
         .await?;
+    let mut imported = 0;
+    if let Some((secret, models)) = models {
+        let conn_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO provider_connections (id, provider_id, name, secret_enc) VALUES ($1,$2,$3,$4)")
+            .bind(conn_id).bind(&id).bind(&r.name).bind(secret).execute(&mut *tx).await?;
+        imported = models.len();
+        let (ids, names): (Vec<_>, Vec<_>) = models.into_iter().unzip();
+        sqlx::query("INSERT INTO custom_models (provider_id, model_id, display_name) SELECT $1, model_id, display_name FROM UNNEST($2::text[], $3::text[]) AS models(model_id, display_name) ON CONFLICT (provider_id, model_id) DO NOTHING")
+            .bind(&id).bind(ids).bind(names).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     reload_rt(&s).await?;
-    super::audit(&s, &a, "provider_node.create", &id, json!({"base_url": r.base_url, "format": r.format})).await;
-    Ok(Json(json!({"id": id})))
+    super::audit(&s, &a, "provider_node.create", &id, json!({"base_url": r.base_url, "format": r.format, "imported": imported})).await;
+    Ok(Json(json!({"id": id, "imported": imported})))
 }
 
 pub async fn delete_node(State(s): State<AppState>, a: Admin, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {

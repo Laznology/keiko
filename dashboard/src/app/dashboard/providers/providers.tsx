@@ -3,6 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { ExternalLink, Plus } from "lucide-react";
 import { useState } from "react";
+import { CustomProviderImport } from "@/components/custom-provider-import";
 import { type Column, Empty, PageHeader, QueryTable, RowMenu, State, Tag } from "@/components/data";
 import { AreaField, FormDialog, FormError, SelectField, TextField } from "@/components/form";
 import { useSession } from "@/components/session";
@@ -213,10 +214,13 @@ export function Providers() {
         </TabsContent>
         <TabsContent value="custom" className="grid gap-4">
           {admin && (
-            <Button variant="outline" className="justify-self-start" onClick={() => setOpen({ kind: "node" })}>
-              <Plus />
-              Add custom provider
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => setOpen({ kind: "import" })}>
+                <Plus />
+                Add custom provider
+              </Button>
+              <Button variant="outline" onClick={() => setOpen({ kind: "node" })}>Set up manually</Button>
+            </div>
           )}
           <QueryTable
             label="Custom providers"
@@ -233,6 +237,7 @@ export function Providers() {
       {open?.kind === "claude" && <ClaudeSignIn connection={open.connection} onClose={() => setOpen(undefined)} onConnected={test} />}
       {open?.kind === "edit" && <EditConnection connection={open.connection} onClose={() => setOpen(undefined)} />}
       {open?.kind === "node" && <NewNode onClose={() => setOpen(undefined)} />}
+      {open?.kind === "import" && <CustomProviderImport onClose={() => setOpen(undefined)} />}
       {confirmation}
     </>
   );

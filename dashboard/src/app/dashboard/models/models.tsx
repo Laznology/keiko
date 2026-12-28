@@ -2,6 +2,7 @@
 
 import { Plus, Search } from "lucide-react";
 import { useDeferredValue, useState } from "react";
+import { CustomProviderImport } from "@/components/custom-provider-import";
 import { type Column, Empty, PageHeader, QueryTable, RowMenu, Tag } from "@/components/data";
 import { FormDialog, SelectField, SelectInput, TextField } from "@/components/form";
 import { useSession } from "@/components/session";
@@ -23,7 +24,7 @@ export function Models() {
   const admin = can("admin");
   const [filter, setFilter] = useState({ text: "", provider: "", kind: "", connected: true });
   const [offset, setOffset] = useState(0);
-  const [open, setOpen] = useState<{ kind: "price"; model: Model } | { kind: "custom" }>();
+  const [open, setOpen] = useState<{ kind: "price"; model: Model } | { kind: "custom" | "import" }>();
   const [confirmation, ask] = useConfirm();
   const q = useDeferredValue(filter.text);
   const models = useGet<{ total: number; models: Model[] }>(`/catalog/models${qs({ q, provider: filter.provider, kind: filter.kind, connected: filter.connected || undefined, limit: PAGE, offset })}`);
@@ -93,10 +94,13 @@ export function Models() {
     <>
       <PageHeader title="Models" intro="What clients can ask for. Prices are in US dollars and set the cost of each request.">
         {admin && (
-          <Button onClick={() => setOpen({ kind: "custom" })}>
-            <Plus />
-            Add model
-          </Button>
+          <>
+            <Button variant="outline" onClick={() => setOpen({ kind: "custom" })}>
+              <Plus />
+              Add model
+            </Button>
+            <Button onClick={() => setOpen({ kind: "import" })}>Import models</Button>
+          </>
         )}
       </PageHeader>
       <div className="mb-4 flex flex-wrap items-center gap-3">
@@ -150,6 +154,7 @@ export function Models() {
       )}
       {open?.kind === "price" && <PriceDialog model={open.model} onClose={() => setOpen(undefined)} />}
       {open?.kind === "custom" && <CustomModel providers={catalog.data?.providers ?? []} onClose={() => setOpen(undefined)} />}
+      {open?.kind === "import" && <CustomProviderImport onClose={() => setOpen(undefined)} onImported={(provider) => change({ provider, text: "", kind: "" })} />}
       {confirmation}
     </>
   );
