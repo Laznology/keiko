@@ -1,0 +1,11 @@
+services:
+  gateway:
+    image: keiko-gateway:local
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+
+  dashboard:
+    image: keiko-dashboard:local
+    build:
+      context: ./dashboard

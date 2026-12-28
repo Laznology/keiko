@@ -69,3 +69,4 @@ echo "  Password: $admin_password"
 echo "Keiko asks you to choose a new password on that first sign-in."
 echo
 echo "Next: docker compose up -d"
+echo "To build the images from source instead: docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build"

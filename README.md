@@ -17,14 +17,20 @@ Implementasi ulang [9router](https://github.com/decolua/9router) dengan gateway 
 
 ## Deploy di server
 
-Image siap pakai ada di `ghcr.io/laznology/keiko-gateway` dan `ghcr.io/laznology/keiko-dashboard`. Di server dengan Docker cukup `git clone`, `cd keiko/deploy`, `sh setup.sh`, lalu `docker compose up -d`. Langkah lengkap, HTTPS dengan Caddy, update, rollback dan backup ada di [docs/DEPLOY.md](docs/DEPLOY.md).
+Image siap pakai ada di `ghcr.io/laznology/keiko-gateway` dan `ghcr.io/laznology/keiko-dashboard`. `docker-compose.yml` di akar repo memakai image itu. Di server dengan Docker cukup `git clone`, `cd keiko`, `sh setup.sh`, lalu `docker compose up -d`. Langkah lengkap, HTTPS dengan Caddy, update, rollback dan backup ada di [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Menjalankan dengan Docker Compose
 
 ```bash
-cp .env.example .env
-docker compose up -d --build
+sh setup.sh
+docker compose up -d
 docker compose --profile observability up -d jaeger
+```
+
+`setup.sh` membuat `.env` dengan rahasia acak; `.env.example` berisi semua pilihan lainnya. Untuk membangun image dari source (misalnya setelah mengubah kode, atau di server ARM), tambahkan `docker-compose.build.yml`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
 - Gateway: `http://localhost:20128` (API `/v1`, MCP `/mcp`, metrik `/metrics`, health `/api/health`)

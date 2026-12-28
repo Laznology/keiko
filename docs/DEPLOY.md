@@ -12,7 +12,7 @@ Panduan ini memasang Keiko dari image siap pakai di GitHub Container Registry, t
 
 ```bash
 git clone https://github.com/Laznology/keiko.git
-cd keiko/deploy
+cd keiko
 sh setup.sh
 docker compose up -d
 docker compose ps
@@ -103,7 +103,7 @@ Isi `KEIKO_VERSION` dengan versi sebelumnya, misalnya `sha-` dari commit lama, l
 Backup database:
 
 ```bash
-docker compose exec -T postgres pg_dump -U keiko -Fc keiko > keiko-$(date +%F).dump
+docker compose exec -T postgres pg_dump -U ninerouter -Fc ninerouter > keiko-$(date +%F).dump
 ```
 
 Simpan file `.env` bersama setiap backup. `NR_MASTER_KEY` di dalamnya satu-satunya kunci untuk membaca API key, login provider dan kredensial MCP yang tersimpan. Database tanpa `.env` yang cocok tetap bisa dipulihkan, tapi semua akun provider harus dihubungkan ulang.
@@ -112,26 +112,27 @@ Restore ke instalasi yang memakai `.env` yang sama:
 
 ```bash
 docker compose stop gateway dashboard
-docker compose exec -T postgres pg_restore -U keiko -d keiko --clean --if-exists < keiko-2026-12-28.dump
+docker compose exec -T postgres pg_restore -U ninerouter -d ninerouter --clean --if-exists < keiko-2026-12-28.dump
 docker compose up -d
 ```
 
 ## 9. Masalah umum
 
-- **`Run setup.sh first to create .env`:** `.env` belum ada di folder `deploy`. Jalankan `sh setup.sh`.
+- **`env file .env not found`:** `.env` belum ada di akar repo. Jalankan `sh setup.sh`.
 - **Login berhasil tapi langsung kembali ke halaman login:** `NR_COOKIE_SECURE=true` sementara dashboard dibuka lewat `http://`. Pakai HTTPS, atau isi `false` untuk percobaan lokal.
 - **Dashboard tidak bisa menghubungi gateway:** lihat `docker compose logs gateway`. Penyebab tersering: database belum siap atau `.env` diubah tanpa `docker compose up -d`.
 - **Akun provider tidak bisa dipakai setelah pindah server:** `NR_MASTER_KEY` berbeda dari server lama. Pakai `.env` lama.
-- **Terkunci setelah salah password berkali-kali:** `docker compose exec postgres psql -U keiko -d keiko -c "DELETE FROM login_throttle"`.
+- **Terkunci setelah salah password berkali-kali:** `docker compose exec postgres psql -U ninerouter -d ninerouter -c "DELETE FROM login_throttle"`.
 
 ## 10. Build dari source
 
-`docker-compose.yml` di akar repo tetap membangun image dari source:
+`docker-compose.build.yml` menambahkan build dari source di atas `docker-compose.yml`, dengan `.env`, database dan volume yang sama. Pakai ini untuk server ARM atau untuk mencoba perubahan kode:
 
 ```bash
-cp .env.example .env
-docker compose up -d --build
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
+
+Instalasi lama yang dulu memakai `docker compose up -d --build` dari akar repo tetap memakai database dan volume yang sama, karena nama proyek (`ninerouter-rs`), user dan database (`ninerouter`) tidak berubah. `.env` lama tanpa `POSTGRES_PASSWORD` tetap memakai password lama `ninerouter`. Untuk pindah ke image siap pakai cukup `docker compose pull` lalu `docker compose up -d`.
 
 ## 11. Cara image dibuat
 
