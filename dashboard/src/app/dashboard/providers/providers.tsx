@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { ExternalLink, Plus } from "lucide-react";
+import Link from "next/link";
 import { useState } from "react";
 import { CustomProviderImport } from "@/components/custom-provider-import";
 import { type Column, Empty, PageHeader, QueryTable, RowMenu, State, Tag } from "@/components/data";
@@ -180,6 +181,9 @@ export function Providers() {
       <PageHeader title="Providers" intro="Turn providers on or off for the whole gateway and connect the accounts it sends requests to. Lower priority numbers are tried first.">
         {admin && (
           <>
+            <Button variant="outline" asChild>
+              <Link href="/dashboard/providers/import">Import from 9router</Link>
+            </Button>
             <Button variant="outline" onClick={() => setOpen({ kind: "chatgpt" })}>
               Sign in with ChatGPT
             </Button>

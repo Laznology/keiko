@@ -2,6 +2,7 @@
 //! (owner > admin > member > viewer).
 
 pub mod auth;
+pub mod import9r;
 pub mod keys;
 pub mod observe;
 pub mod org;
@@ -9,6 +10,7 @@ pub mod playground;
 pub mod tools;
 pub mod providers;
 
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use serde_json::Value;
@@ -52,6 +54,8 @@ pub fn router() -> Router<AppState> {
         .route("/connections/claude/finish", post(providers::finish_claude))
         .route("/connections/{id}", patch(providers::update_connection).delete(providers::delete_connection))
         .route("/connections/{id}/test", post(providers::test_connection))
+        .route("/import/9router/preview", post(import9r::preview).layer(DefaultBodyLimit::max(import9r::MAX_FILE_BYTES)))
+        .route("/import/9router", post(import9r::import).layer(DefaultBodyLimit::max(import9r::MAX_FILE_BYTES + 1024 * 1024)))
         .route("/provider-nodes", get(providers::list_nodes).post(providers::create_node))
         .route("/provider-nodes/{id}", delete(providers::delete_node))
         .route("/custom-models", get(providers::list_custom_models).post(providers::create_custom_model))

@@ -77,7 +77,7 @@ client = OpenAI(base_url="http://localhost:20128/v1", api_key="sk-9r-...")
 
 Klien Anthropic, Google GenAI, LiteLLM, LangChain, Claude Code dan Codex cukup diarahkan ke base URL gateway; cuplikan lengkap ada di halaman **Integrations** dashboard.
 
-Dokumen OpenAPI ada di `GET /openapi.json` (kompatibel OpenAI) dan `GET /openapi/anthropic.json`, dengan base URL dari `PUBLIC_GATEWAY_URL` bila diatur; halaman **API docs** di dashboard menampilkannya. Model bisa dicoba tanpa virtual key di halaman **Playground**, dan token dihitung di **Token calculator**.
+Dokumen OpenAPI ada di `GET /openapi.json` (kompatibel OpenAI) dan `GET /openapi/anthropic.json`, dengan base URL dari `PUBLIC_GATEWAY_URL` bila diatur; halaman **API docs** di dashboard menampilkannya. Akun provider dari 9router bisa dipindahkan lewat **Providers > Import from 9router** dengan file Download Backup dari halaman Profile 9router, tanpa login ulang atau menempel API key lagi. Model bisa dicoba tanpa virtual key di halaman **Playground**, dan token dihitung di **Token calculator**.
 
 ## Tes
 

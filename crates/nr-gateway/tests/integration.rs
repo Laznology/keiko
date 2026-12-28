@@ -1129,3 +1129,117 @@ async fn claude_parallel_requests_refresh_a_rotating_token_once() {
     assert_eq!(calls("claude-token:refresh_token"), 1);
     assert_eq!(calls("sk-ant-oat01-access-2"), 8, "semua request memakai token baru");
 }
+
+/// A file shaped like 9router's Download Backup, with made-up credentials only.
+fn ninerouter_backup(mock: &str) -> Value {
+    json!({
+        "settings": {"password": "should-not-matter"},
+        "apiKeys": [{"id": "k1", "key": "sk-9router-client-key"}],
+        "combos": [{"id": "x", "name": "combo", "models": []}],
+        "providerNodes": [
+            {"id": "openai-compatible-chat-n1", "type": "openai-compatible", "name": "Lab node", "prefix": "labnode", "apiType": "chat", "baseUrl": format!("{mock}/v1")},
+            {"id": "openai-compatible-chat-n2", "type": "openai-compatible", "name": "Bad node", "prefix": "badnode", "apiType": "chat", "baseUrl": "file:///etc/passwd"}
+        ],
+        "proxyPools": [{"id": "relay", "type": "vercel", "proxyUrl": "https://relay.example", "isActive": true}],
+        "customModels": [{"providerAlias": "labnode", "id": "gpt-test", "type": "llm", "name": "Lab model"}],
+        "providerConnections": [
+            {"id": "a1", "provider": "openai", "authType": "apikey", "name": "Work OpenAI", "priority": 2, "isActive": true, "apiKey": "sk-import-fake-1"},
+            {"id": "a2", "provider": "openai", "authType": "apikey", "name": "Same key again", "isActive": true, "apiKey": "sk-import-fake-1"},
+            {"id": "a3", "provider": "anthropic", "authType": "apikey", "name": "Off in 9router", "isActive": false, "apiKey": "sk-ant-import-fake"},
+            {"id": "a4", "provider": "codex", "authType": "oauth", "email": "me@example.test", "isActive": true, "accessToken": "access-import-fake", "refreshToken": "refresh-import-fake", "expiresAt": "2030-01-01T00:00:00.000Z", "providerSpecificData": {"chatgptAccountId": "acct-import-1"}},
+            {"id": "a5", "provider": "openai-compatible-chat-n1", "authType": "apikey", "name": "Lab key", "isActive": true, "apiKey": "lab-import-key"},
+            {"id": "a6", "provider": "no-such-provider", "authType": "apikey", "name": "Unknown", "apiKey": "x-import-1"},
+            {"id": "a7", "provider": "grok-web", "authType": "cookie", "name": "Cookie account", "cookie": "cookie-import-fake"},
+            {"id": "a8", "provider": "github", "authType": "oauth", "name": "Copilot", "accessToken": "gh-import-fake", "refreshToken": "gh-refresh-fake"},
+            {"id": "a9", "provider": "openai", "authType": "apikey", "name": "No key"},
+            {"id": "a10", "provider": "groq", "authType": "apikey", "name": "Behind relay", "apiKey": "groq-import-fake", "providerSpecificData": {"proxyPoolId": "relay"}},
+            {"id": "a11", "provider": "openai-compatible-chat-n2", "authType": "apikey", "name": "Bad node key", "apiKey": "bad-node-key"},
+            {"id": "a12", "provider": "deepseek", "authType": "apikey", "name": "Already here", "apiKey": "ds-existing-key"},
+            "not an object"
+        ]
+    })
+}
+
+#[tokio::test]
+async fn ninerouter_backup_imports_accounts_without_leaking_secrets() {
+    let e = setup().await;
+    let secrets = ["sk-import-fake-1", "sk-ant-import-fake", "access-import-fake", "refresh-import-fake", "lab-import-key", "cookie-import-fake", "gh-import-fake", "groq-import-fake", "bad-node-key", "ds-existing-key", "sk-9router-client-key"];
+    e.admin_post("/connections", json!({"provider_id": "deepseek", "name": "My DeepSeek", "api_key": "ds-existing-key"})).await;
+    assert_eq!(e.put(&e.admin, "/catalog/providers/anthropic/state", json!({"enabled": false})).await.status(), 200);
+    let backup = ninerouter_backup(&e.mock);
+    let url = |p: &str| format!("{}/admin/api/import/9router{p}", e.gw);
+
+    let r = e.http.post(url("/preview")).bearer_auth(&e.admin).json(&backup).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    for s in secrets {
+        assert!(!text.contains(s), "the preview shows {s}");
+    }
+    let preview: Value = serde_json::from_str(&text).unwrap();
+    let status = |name: &str| preview["items"].as_array().unwrap().iter().find(|i| i["name"] == name).map(|i| i["status"].as_str().unwrap().to_string()).unwrap_or_default();
+    assert_eq!(status("Work OpenAI"), "ready");
+    assert_eq!(status("Same key again"), "repeated");
+    assert_eq!(status("Off in 9router"), "ready");
+    assert_eq!(status("me@example.test"), "ready");
+    assert_eq!(status("Lab key"), "ready");
+    for name in ["Unknown", "Cookie account", "Copilot", "No key", "Behind relay", "Bad node key"] {
+        assert_eq!(status(name), "unsupported", "{name}");
+    }
+    assert_eq!(status("Already here"), "in_keiko");
+    assert_eq!(preview["counts"], json!({"ready": 4, "already_imported": 0, "in_keiko": 1, "repeated": 1, "unsupported": 7}));
+    assert_eq!(preview["rotating_sign_ins"], true);
+
+    let keys: Vec<Value> = preview["items"].as_array().unwrap().iter().map(|i| i["key"].clone()).collect();
+    let r = e.http.post(url("")).bearer_auth(&e.admin).json(&json!({"file": backup, "keys": keys})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    for s in secrets {
+        assert!(!text.contains(s), "the import result shows {s}");
+    }
+    let done: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(done["imported"], 4);
+    assert_eq!(done["custom_providers"], json!(["labnode"]));
+
+    let conns = e.admin_get("/connections").await;
+    let by = |name: &str| conns.as_array().unwrap().iter().find(|c| c["name"] == name).cloned().unwrap_or(Value::Null);
+    assert_eq!(by("Work OpenAI")["priority"], 2);
+    assert_eq!(by("Off in 9router")["is_active"], false);
+    let codex = by("me@example.test");
+    assert_eq!(codex["auth_type"], "oauth");
+    assert_eq!(codex["extra_headers"]["chatgpt-account-id"], "acct-import-1");
+    assert!(codex["oauth_token_url"].as_str().unwrap().starts_with(&e.mock), "token URL comes from Keiko's own setting");
+    assert_eq!(conns.as_array().unwrap().len(), 5);
+    let providers = e.admin_get("/catalog/providers").await;
+    let anthropic = providers["providers"].as_array().unwrap().iter().find(|p| p["id"] == "anthropic").unwrap();
+    assert_eq!(anthropic["enabled"], false, "a provider the admin turned off stays off");
+
+    let k = e.key(json!({})).await;
+    assert_eq!(e.chat(&k, "labnode/gpt-test", false).await.status(), 200);
+    assert!(e.mock_state.bodies.lock().unwrap().iter().any(|(key, b)| key == "lab-import-key" && b["model"] == "gpt-test"));
+
+    let again: Value = e.http.post(url("/preview")).bearer_auth(&e.admin).json(&backup).send().await.unwrap().json().await.unwrap();
+    assert_eq!(again["counts"]["ready"], 0);
+    assert_eq!(again["counts"]["already_imported"], 4);
+    let r: Value = e.http.post(url("")).bearer_auth(&e.admin).json(&json!({"file": backup, "keys": keys})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["imported"], 0);
+    assert_eq!(e.admin_get("/connections").await.as_array().unwrap().len(), 5, "importing again adds no copies");
+
+    let audit = e.admin_get("/audit?limit=200").await.to_string();
+    assert!(audit.contains("connection.import"));
+    for s in secrets {
+        assert!(!audit.contains(s), "the audit log shows {s}");
+    }
+
+    for (body, want) in [("{not json", "valid JSON"), ("[]", "9router backup"), ("{\"providerConnections\": \"sk-import-fake-1\"}", "9router backup")] {
+        let r = e.http.post(url("/preview")).bearer_auth(&e.admin).header("content-type", "application/json").body(body).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        let t = r.text().await.unwrap();
+        assert!(t.contains(want) && !t.contains("sk-import-fake-1"), "{t}");
+    }
+    let big = vec![b' '; 9 * 1024 * 1024];
+    let r = e.http.post(url("/preview")).bearer_auth(&e.admin).body(big).send().await.unwrap();
+    assert_eq!(r.status(), 413);
+    let (_, member) = e.user("member@test.local", "member").await;
+    let r = e.http.post(url("/preview")).bearer_auth(&member).json(&backup).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+}
