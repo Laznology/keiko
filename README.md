@@ -15,6 +15,10 @@ Implementasi ulang [9router](https://github.com/decolua/9router) dengan gateway 
 | `docs/ARSITEKTUR.md` | Arsitektur dan pemetaan fitur lama/baru ke kode |
 | `scripts/` | Ekstraktor katalog dan skrip tes |
 
+## Deploy di server
+
+Image siap pakai ada di `ghcr.io/laznology/keiko-gateway` dan `ghcr.io/laznology/keiko-dashboard`. Di server dengan Docker cukup `git clone`, `cd keiko/deploy`, `sh setup.sh`, lalu `docker compose up -d`. Langkah lengkap, HTTPS dengan Caddy, update, rollback dan backup ada di [docs/DEPLOY.md](docs/DEPLOY.md).
+
 ## Menjalankan dengan Docker Compose
 
 ```bash

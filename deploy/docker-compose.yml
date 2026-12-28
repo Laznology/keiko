@@ -1,0 +1,59 @@
+name: keiko
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: keiko
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run setup.sh first to create .env}
+      POSTGRES_DB: keiko
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U keiko -d keiko"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  gateway:
+    image: ${KEIKO_IMAGE_PREFIX:-ghcr.io/laznology}/keiko-gateway:${KEIKO_VERSION:-latest}
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://keiko:${POSTGRES_PASSWORD}@postgres:5432/keiko
+    ports:
+      - "${KEIKO_BIND:-127.0.0.1}:${GATEWAY_PORT:-20128}:20128"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:20128/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 6
+    restart: unless-stopped
+
+  dashboard:
+    image: ${KEIKO_IMAGE_PREFIX:-ghcr.io/laznology}/keiko-dashboard:${KEIKO_VERSION:-latest}
+    environment:
+      GATEWAY_URL: http://gateway:20128
+      NR_COOKIE_SECURE: ${NR_COOKIE_SECURE:-false}
+      NR_PROXY_SECRET: ${NR_PROXY_SECRET:?Run setup.sh first to create .env}
+      NR_TRUST_PROXY: ${NR_TRUST_PROXY:-false}
+      PUBLIC_GATEWAY_URL: ${PUBLIC_GATEWAY_URL:-}
+    ports:
+      - "${KEIKO_BIND:-127.0.0.1}:${DASHBOARD_PORT:-3000}:3000"
+    depends_on:
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/login').then((r) => process.exit(r.status < 500 ? 0 : 1), () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 6
+    restart: unless-stopped
+
+volumes:
+  pgdata:
