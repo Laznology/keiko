@@ -4,6 +4,7 @@ pub mod admin;
 pub mod alerts;
 pub mod auth;
 pub mod budget;
+pub mod claude;
 pub mod codex;
 pub mod config;
 pub mod crypto;

@@ -16,10 +16,12 @@ import { ms } from "@/lib/format";
 import type { Connection, ConnectionTest, Provider, ProviderNode } from "@/lib/types";
 import { CatalogGrid } from "./catalog-grid";
 
-type Open = { kind: "new"; provider?: string } | { kind: "chatgpt"; connection?: Connection } | { kind: "edit"; connection: Connection } | { kind: "node" };
+type Open = { kind: "new"; provider?: string } | { kind: "chatgpt"; connection?: Connection } | { kind: "claude"; connection?: Connection } | { kind: "edit"; connection: Connection } | { kind: "node" } | { kind: "import" };
 
 /** Catalog id of the provider that is reached with a ChatGPT account. */
 const CHATGPT = "codex";
+/** Catalog id of the provider that is reached with a Claude subscription via Claude Code OAuth. */
+const CLAUDE = "claude";
 
 /** Parses `Name: value` lines. */
 export function headerLines(text: string) {
@@ -114,6 +116,7 @@ export function Providers() {
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => setOpen({ kind: "edit", connection: c })}>Edit</DropdownMenuItem>
                 {c.provider_id === CHATGPT && <DropdownMenuItem onSelect={() => setOpen({ kind: "chatgpt", connection: c })}>Sign in again</DropdownMenuItem>}
+                {c.provider_id === CLAUDE && <DropdownMenuItem onSelect={() => setOpen({ kind: "claude", connection: c })}>Sign in again</DropdownMenuItem>}
                 <DropdownMenuItem
                   variant="destructive"
                   onSelect={() =>
@@ -179,6 +182,9 @@ export function Providers() {
             <Button variant="outline" onClick={() => setOpen({ kind: "chatgpt" })}>
               Sign in with ChatGPT
             </Button>
+            <Button variant="outline" onClick={() => setOpen({ kind: "claude" })}>
+              Sign in with Claude
+            </Button>
             <Button onClick={() => setOpen({ kind: "new" })}>
               <Plus />
               Connect account
@@ -193,7 +199,7 @@ export function Providers() {
           <TabsTrigger value="custom">Custom</TabsTrigger>
         </TabsList>
         <TabsContent value="catalog">
-          <CatalogGrid query={catalog} providers={providers} onConnect={(p) => setOpen(p.id === CHATGPT ? { kind: "chatgpt" } : { kind: "new", provider: p.id })} />
+          <CatalogGrid query={catalog} providers={providers} onConnect={(p) => setOpen(p.id === CHATGPT ? { kind: "chatgpt" } : p.id === CLAUDE ? { kind: "claude" } : { kind: "new", provider: p.id })} />
         </TabsContent>
         <TabsContent value="accounts">
           <QueryTable
@@ -222,8 +228,9 @@ export function Providers() {
           />
         </TabsContent>
       </Tabs>
-      {open?.kind === "new" && <NewConnection providers={providers} initial={open.provider} onChatGpt={() => setOpen({ kind: "chatgpt" })} onClose={() => setOpen(undefined)} />}
+      {open?.kind === "new" && <NewConnection providers={providers} initial={open.provider} onChatGpt={() => setOpen({ kind: "chatgpt" })} onClaude={() => setOpen({ kind: "claude" })} onClose={() => setOpen(undefined)} />}
       {open?.kind === "chatgpt" && <ChatGptSignIn connection={open.connection} onClose={() => setOpen(undefined)} onConnected={test} />}
+      {open?.kind === "claude" && <ClaudeSignIn connection={open.connection} onClose={() => setOpen(undefined)} onConnected={test} />}
       {open?.kind === "edit" && <EditConnection connection={open.connection} onClose={() => setOpen(undefined)} />}
       {open?.kind === "node" && <NewNode onClose={() => setOpen(undefined)} />}
       {confirmation}
@@ -286,7 +293,65 @@ function ChatGptSignIn({ connection, onClose, onConnected }: { connection?: Conn
   );
 }
 
-function NewConnection({ providers, initial = "", onChatGpt, onClose }: { providers: Provider[]; initial?: string; onChatGpt: () => void; onClose: () => void }) {
+/**
+ * Signs in to a Claude subscription through Claude Code's OAuth flow. Anthropic sends
+ * the browser back to `http://localhost:<port>/callback` on the user's own computer,
+ * so the user pastes that address here. Anthropic intends this login for Claude Code
+ * only; an account used through a gateway can be limited or banned.
+ */
+function ClaudeSignIn({ connection, onClose, onConnected }: { connection?: Connection; onClose: () => void; onConnected: (id: string) => void }) {
+  const send = useSend<{ id: string; name: string }>({ silent: true });
+  const port = typeof window === "undefined" ? "3000" : window.location.port || "3000";
+  const attempt = useQuery<{ url: string; flow: string }, ApiError>({
+    queryKey: ["claude-sign-in", port],
+    queryFn: () => gw(`/connections/claude/start?port=${encodeURIComponent(port)}`, { method: "POST" }),
+    staleTime: Infinity,
+    gcTime: 0,
+  });
+  return (
+    <FormDialog
+      title={connection ? `Sign in again to ${connection.name}` : "Sign in with Claude"}
+      description="Uses the Claude access included in your Claude subscription through Claude Code's login. Anthropic intends that login for Claude Code only, and may limit or ban accounts used elsewhere."
+      submit={connection ? "Update account" : "Connect"}
+      onClose={onClose}
+      onSubmit={async (f) => {
+        if (!attempt.data) throw attempt.error ?? new Error("The sign-in page isn't ready yet. Try again in a moment.");
+        const { id } = await send.mutateAsync({
+          path: "/connections/claude/finish",
+          body: { flow: attempt.data.flow, callback: f.get("callback"), name: f.get("name") ?? "", connection_id: connection?.id },
+          done: connection ? "Account updated" : "Account connected",
+        });
+        onConnected(id);
+      }}
+    >
+      <ol className="grid gap-5">
+        <li className="grid justify-items-start gap-2">
+          <p>1. Sign in to Claude in a new tab.</p>
+          {attempt.data ? (
+            <Button asChild variant="outline">
+              <a href={attempt.data.url} target="_blank" rel="noopener noreferrer">
+                <ExternalLink />
+                Open sign-in page
+              </a>
+            </Button>
+          ) : (
+            <Button type="button" variant="outline" disabled={!attempt.error} onClick={() => attempt.refetch()}>
+              {attempt.error ? "Try again" : "Preparing…"}
+            </Button>
+          )}
+          {attempt.error && <FormError>{attempt.error.message}</FormError>}
+        </li>
+        <li className="grid gap-3">
+          <p className="text-pretty">2. After you approve, the browser goes to a page that doesn&apos;t load. That&apos;s expected. Copy its full address and paste it here.</p>
+          <AreaField label="Address from the browser" name="callback" rows={3} required autoComplete="off" placeholder={`http://localhost:${port}/callback?code=…&state=…`} />
+        </li>
+      </ol>
+      {!connection && <TextField label="Account name" name="name" hint="Leave empty to use the account's email." />}
+    </FormDialog>
+  );
+}
+
+function NewConnection({ providers, initial = "", onChatGpt, onClaude, onClose }: { providers: Provider[]; initial?: string; onChatGpt: () => void; onClaude: () => void; onClose: () => void }) {
   const send = useSend({ silent: true });
   const [auth, setAuth] = useState("apikey");
   const usable = providers.filter((p) => p.supported).sort((a, b) => a.name.localeCompare(b.name));
@@ -311,7 +376,7 @@ function NewConnection({ providers, initial = "", onChatGpt, onClose }: { provid
       }}
     >
       <div className="grid gap-5 sm:grid-cols-2">
-        <SelectField label="Provider" name="provider_id" defaultValue={initial} required onChange={(e) => e.target.value === CHATGPT && onChatGpt()}>
+        <SelectField label="Provider" name="provider_id" defaultValue={initial} required onChange={(e) => (e.target.value === CHATGPT ? onChatGpt() : e.target.value === CLAUDE && onClaude())}>
           <option value="" disabled>
             Choose a provider
           </option>

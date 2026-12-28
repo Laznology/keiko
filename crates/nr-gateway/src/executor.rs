@@ -10,6 +10,7 @@ use std::time::Duration;
 use nr_core::catalog::ProviderDef;
 use nr_core::translate::{responses, Format};
 
+use crate::claude;
 use crate::codex;
 use crate::state::{AppStateInner, Connection};
 
@@ -142,6 +143,15 @@ pub fn build(provider: &ProviderDef, conn: Option<&Connection>, model: &str, mut
             put(&mut headers, k, &v);
         }
     }
+    if provider.id == claude::PROVIDER {
+        if let Some(c) = conn {
+            let (prepared, _) = claude::prepare(c, body);
+            body = prepared;
+            for (k, v) in claude::headers(c, &base) {
+                put(&mut headers, k, &v);
+            }
+        }
+    }
     Ok(Target { url: endpoint_url(&base, &fmt, model, stream), headers, body })
 }
 
@@ -195,11 +205,16 @@ impl AppStateInner {
             c.token_expires_at = expires;
             return Ok(c);
         }
-        let mut form = vec![("grant_type", "refresh_token".to_string()), ("refresh_token", conn.refresh_token.clone().unwrap_or_default())];
-        if let Some(cid) = &conn.oauth_client_id {
-            form.push(("client_id", cid.clone()));
-        }
-        let resp: Value = self.http.post(&url).timeout(Duration::from_secs(30)).form(&form).send().await?.error_for_status()?.json().await?;
+        let request = if conn.provider_id == claude::PROVIDER {
+            self.http.post(&url).timeout(Duration::from_secs(30)).json(&claude::refresh_body(&conn.refresh_token.clone().unwrap_or_default()))
+        } else {
+            let mut form = vec![("grant_type", "refresh_token".to_string()), ("refresh_token", conn.refresh_token.clone().unwrap_or_default())];
+            if let Some(cid) = &conn.oauth_client_id {
+                form.push(("client_id", cid.clone()));
+            }
+            self.http.post(&url).timeout(Duration::from_secs(30)).form(&form)
+        };
+        let resp: Value = request.send().await?.error_for_status()?.json().await?;
         let access = resp.get("access_token").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("respons token tanpa access_token"))?.to_string();
         let refresh = resp.get("refresh_token").and_then(|v| v.as_str()).map(|s| s.to_string()).or(conn.refresh_token.clone());
         let exp = chrono::Utc::now() + chrono::Duration::seconds(resp.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600));

@@ -48,6 +48,8 @@ pub fn router() -> Router<AppState> {
         .route("/connections", get(providers::list_connections).post(providers::create_connection))
         .route("/connections/chatgpt/start", post(providers::start_chatgpt))
         .route("/connections/chatgpt/finish", post(providers::finish_chatgpt))
+        .route("/connections/claude/start", post(providers::start_claude))
+        .route("/connections/claude/finish", post(providers::finish_claude))
         .route("/connections/{id}", patch(providers::update_connection).delete(providers::delete_connection))
         .route("/connections/{id}/test", post(providers::test_connection))
         .route("/provider-nodes", get(providers::list_nodes).post(providers::create_node))

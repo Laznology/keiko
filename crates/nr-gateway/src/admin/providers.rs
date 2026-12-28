@@ -12,6 +12,7 @@ use uuid::Uuid;
 use nr_core::combo::{has_cycle, Strategy};
 
 use crate::auth::{Admin, ApiError, Role};
+use crate::claude;
 use crate::codex;
 use crate::executor;
 use crate::state::{AppState, Settings};
@@ -257,6 +258,72 @@ pub async fn finish_chatgpt(State(s): State<AppState>, a: Admin, Json(r): Json<F
     reload_rt(&s).await?;
     let action = if r.connection_id.is_some() { "connection.update" } else { "connection.create" };
     super::audit(&s, &a, action, &id.to_string(), json!({"provider": codex::PROVIDER, "name": name, "method": "chatgpt"})).await;
+    Ok(Json(json!({"id": id, "name": name})))
+}
+
+/// Mulai login akun Claude Code. `port` = port dashboard yang sedang dibuka pengguna;
+/// Anthropic mengirim browser ke `http://localhost:<port>/callback`.
+pub async fn start_claude(State(s): State<AppState>, a: Admin, Query(q): Query<ClaudeStart>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let port = q.port.filter(|p| !p.is_empty()).unwrap_or_else(|| "3000".to_string());
+    let (url, flow) = claude::start(&s, a.user_id, &port);
+    Ok(Json(json!({"url": url, "flow": flow})))
+}
+
+#[derive(Deserialize)]
+pub struct ClaudeStart {
+    pub port: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct FinishClaude {
+    pub flow: String,
+    /// Alamat callback yang ditempel pengguna.
+    pub callback: String,
+    #[serde(default)]
+    pub name: String,
+    /// Login ulang untuk koneksi yang sudah ada.
+    pub connection_id: Option<Uuid>,
+}
+
+pub async fn finish_claude(State(s): State<AppState>, a: Admin, Json(r): Json<FinishClaude>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    if let Some(id) = r.connection_id {
+        let found: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM provider_connections WHERE id = $1 AND provider_id = $2").bind(id).bind(claude::PROVIDER).fetch_optional(&s.db).await?;
+        found.ok_or_else(ApiError::not_found)?;
+    }
+    let t = claude::finish(&s, a.user_id, &r.flow, &r.callback).await?;
+    let secret = s.crypto.encrypt(&t.access);
+    let refresh = t.refresh.as_deref().map(|x| s.crypto.encrypt(x));
+    let name = [r.name.trim(), t.email.as_deref().unwrap_or("")].into_iter().find(|n| !n.is_empty()).unwrap_or("Claude").to_string();
+    let id = r.connection_id.unwrap_or_else(Uuid::new_v4);
+    if r.connection_id.is_some() {
+        sqlx::query("UPDATE provider_connections SET auth_type = 'oauth', secret_enc = $2, refresh_token_enc = $3, token_expires_at = $4, oauth_token_url = $5, oauth_client_id = $6 WHERE id = $1")
+            .bind(id)
+            .bind(secret)
+            .bind(refresh)
+            .bind(t.expires_at)
+            .bind(claude::token_url(&s))
+            .bind(claude::CLIENT_ID)
+            .execute(&s.db)
+            .await?;
+        s.clear_cooldown(&id);
+    } else {
+        sqlx::query("INSERT INTO provider_connections (id, provider_id, name, auth_type, secret_enc, refresh_token_enc, token_expires_at, oauth_token_url, oauth_client_id) VALUES ($1,$2,$3,'oauth',$4,$5,$6,$7,$8)")
+            .bind(id)
+            .bind(claude::PROVIDER)
+            .bind(&name)
+            .bind(secret)
+            .bind(refresh)
+            .bind(t.expires_at)
+            .bind(claude::token_url(&s))
+            .bind(claude::CLIENT_ID)
+            .execute(&s.db)
+            .await?;
+    }
+    reload_rt(&s).await?;
+    let action = if r.connection_id.is_some() { "connection.update" } else { "connection.create" };
+    super::audit(&s, &a, action, &id.to_string(), json!({"provider": claude::PROVIDER, "name": name, "method": "claude"})).await;
     Ok(Json(json!({"id": id, "name": name})))
 }
 

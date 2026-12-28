@@ -51,7 +51,8 @@ async fn mock_openai(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) 
 }
 
 async fn mock_claude(State(m): State<Mock>, h: HeaderMap, Json(b): Json<Value>) -> Response {
-    let key = h.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let xkey = h.get("x-api-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let key = if xkey.is_empty() { bearer(&h) } else { xkey };
     m.bodies.lock().unwrap().push((key, b.clone()));
     let usage = json!({"input_tokens": 10, "output_tokens": 7, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20});
     if b.get("stream").and_then(|s| s.as_bool()).unwrap_or(false) {
@@ -86,6 +87,23 @@ async fn mock_mcp(Json(b): Json<Value>) -> Response {
     let mut r = Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response();
     r.headers_mut().insert("mcp-session-id", "sess-1".parse().unwrap());
     r
+}
+
+/// Token OAuth Anthropic tiruan: JSON, refresh token sekali pakai.
+async fn mock_anthropic_token(State(m): State<Mock>, Json(b): Json<Value>) -> Response {
+    let get = |k: &str| b.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    m.bodies.lock().unwrap().push((format!("claude-token:{}", get("grant_type")), b.clone()));
+    let grant = if get("grant_type") == "refresh_token" { get("refresh_token") } else { get("code") };
+    let (expires, n) = match grant.as_str() {
+        "ac_ok" => (3600, 1),
+        "ac_hampir_habis" => (1, 1),
+        "refresh-1" => {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            (3600, 2)
+        }
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"}))).into_response(),
+    };
+    Json(json!({"access_token": format!("sk-ant-oat01-access-{n}"), "refresh_token": format!("refresh-{n}"), "expires_in": expires, "account": {"email_address": "saya@contoh.id"}})).into_response()
 }
 
 /// Token OAuth tiruan. Tiap refresh token hanya berlaku sekali, seperti di OpenAI.
@@ -138,6 +156,7 @@ async fn spawn_mock() -> (String, Mock) {
         .route("/v1/embeddings", post(mock_embeddings))
         .route("/mcp", post(mock_mcp))
         .route("/oauth/token", post(mock_openai_token))
+        .route("/anthropic/oauth/token", post(mock_anthropic_token))
         .route("/codex/responses", post(mock_codex))
         .route("/v1/systemone", post(mock_systemone))
         .with_state(m.clone());
@@ -168,6 +187,7 @@ async fn setup() -> Env {
     let (mock, mock_state) = spawn_mock().await;
     let mut cfg = Config::for_tests(u.as_str());
     cfg.openai_auth_url = mock.clone();
+    cfg.anthropic_auth_url = format!("{mock}/anthropic");
     cfg.proxy_secret = Some(PROXY_SECRET.into());
     let (state, _) = nr_gateway::build_state(cfg, None).await.unwrap();
     let app = nr_gateway::build_router(state);
@@ -617,6 +637,18 @@ impl Env {
         b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         self.http.post(format!("{}/admin/api/connections/chatgpt/finish", self.gw)).bearer_auth(&self.admin).json(&b).send().await.unwrap()
     }
+    /// Login Claude Code sampai selesai dengan port dashboard pilihan. Mengembalikan respons `finish`.
+    async fn claude(&self, code: &str, extra: Value, port: &str) -> reqwest::Response {
+        let start = self.admin_post(&format!("/connections/claude/start?port={port}"), json!({})).await;
+        let url = url::Url::parse(start["url"].as_str().unwrap()).unwrap();
+        let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["redirect_uri"], format!("http://localhost:{port}/callback"));
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(q["code"], "true");
+        let mut b = json!({"flow": start["flow"], "callback": format!("http://localhost:{port}/callback?code={code}&state={}", q["state"])});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        self.http.post(format!("{}/admin/api/connections/claude/finish", self.gw)).bearer_auth(&self.admin).json(&b).send().await.unwrap()
+    }
     async fn point_codex_at_mock(&self, id: &str) {
         let r = self.http.patch(format!("{}/admin/api/connections/{id}", self.gw)).bearer_auth(&self.admin).json(&json!({"base_url_override": format!("{}/codex/responses", self.mock)})).send().await.unwrap();
         assert_eq!(r.status(), 200);
@@ -888,4 +920,59 @@ async fn systemone_decision_models() {
     let logs = e.logs().await;
     let one = logs.iter().find(|l| l["endpoint"] == "/v1/systemone" && l["status_code"] == 200).unwrap();
     assert_eq!(one["input_tokens"], 12);
+}
+
+#[tokio::test]
+async fn claude_sign_in_then_chat_through_claude_oauth() {
+    let e = setup().await;
+    let r = e.claude("ac_salah", json!({}), "3100").await;
+    assert_eq!(r.status(), 400);
+    let r = e.claude("ac_ok", json!({"flow": "rusak"}), "3100").await;
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "oauth_flow_expired");
+
+    let done: Value = e.claude("ac_ok", json!({}), "3100").await.json().await.unwrap();
+    assert_eq!(done["name"], "saya@contoh.id");
+    let id = done["id"].as_str().unwrap();
+    // Arahkan koneksi ke server tiruan.
+    let r = e.http.patch(format!("{}/admin/api/connections/{id}", e.gw)).bearer_auth(&e.admin).json(&json!({"base_url_override": format!("{}/v1/messages", e.mock)})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let k = e.key(json!({})).await;
+    let body = json!({"model": "cc/claude-sonnet-5", "max_tokens": 30, "messages": [{"role": "user", "content": "halo"}]});
+    let v: Value = e.http.post(format!("{}/v1/chat/completions", e.gw)).bearer_auth(&k).json(&body).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "Hai", "{v}");
+    let sent = e.mock_state.bodies.lock().unwrap().last().unwrap().1.clone();
+    let sys = sent["system"].as_array().unwrap();
+    assert!(sys[0]["text"].as_str().unwrap().starts_with("x-anthropic-billing-header:"));
+    assert_eq!(sys[1]["text"], "You are Claude Code, Anthropic's official CLI for Claude.");
+    let md: Value = serde_json::from_str(sent["metadata"]["user_id"].as_str().unwrap()).unwrap();
+    assert!(md["device_id"].is_string());
+    // Login ulang tidak menambah akun.
+    let again: Value = e.claude("ac_ok", json!({"connection_id": id}), "3100").await.json().await.unwrap();
+    assert_eq!(again["id"], id);
+    assert_eq!(e.admin_get("/connections").await.as_array().unwrap().len(), 1, "login ulang tidak menambah akun");
+}
+
+#[tokio::test]
+async fn claude_sign_in_needs_admin() {
+    let e = setup().await;
+    let (_, member) = e.user("anggota3@test.local", "member").await;
+    for path in ["start", "finish"] {
+        let r = e.http.post(format!("{}/admin/api/connections/claude/{path}", e.gw)).bearer_auth(&member).json(&json!({"flow": "x", "callback": "x"})).send().await.unwrap();
+        assert_eq!(r.status(), 403);
+    }
+}
+
+#[tokio::test]
+async fn claude_parallel_requests_refresh_a_rotating_token_once() {
+    let e = setup().await;
+    let done: Value = e.claude("ac_hampir_habis", json!({}), "3000").await.json().await.unwrap();
+    let id = done["id"].as_str().unwrap();
+    e.http.patch(format!("{}/admin/api/connections/{id}", e.gw)).bearer_auth(&e.admin).json(&json!({"base_url_override": format!("{}/v1/messages", e.mock)})).send().await.unwrap();
+    let k = e.key(json!({})).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let all: Vec<reqwest::Response> = futures::future::join_all((0..8).map(|_| e.http.post(format!("{}/v1/chat/completions", e.gw)).bearer_auth(&k).json(&json!({"model": "cc/claude-sonnet-5", "stream": false, "messages": [{"role": "user", "content": "halo"}]})).send())).await.into_iter().map(Result::unwrap).collect();
+    assert!(all.iter().all(|r| r.status() == 200));
+    let calls = |name: &str| e.mock_state.bodies.lock().unwrap().iter().filter(|b| b.0 == name).count();
+    assert_eq!(calls("claude-token:refresh_token"), 1);
+    assert_eq!(calls("sk-ant-oat01-access-2"), 8, "semua request memakai token baru");
 }

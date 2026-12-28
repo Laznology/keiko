@@ -30,6 +30,8 @@ pub struct Config {
     pub proxy_secret: Option<String>,
     /// Server OAuth OpenAI untuk login akun ChatGPT.
     pub openai_auth_url: String,
+    /// Server Anthropic untuk login akun Claude Code.
+    pub anthropic_auth_url: String,
     /// Alamat publik gateway untuk dokumen OpenAPI (`PUBLIC_GATEWAY_URL`).
     pub public_url: Option<String>,
 }
@@ -65,6 +67,7 @@ impl Config {
             cors_origins: var("NR_CORS_ORIGINS", "http://localhost:3000").split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             proxy_secret: opt("NR_PROXY_SECRET"),
             openai_auth_url: "https://auth.openai.com".into(),
+            anthropic_auth_url: "https://api.anthropic.com".into(),
             public_url: opt("PUBLIC_GATEWAY_URL"),
         }
     }
