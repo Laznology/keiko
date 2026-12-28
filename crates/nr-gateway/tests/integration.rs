@@ -1243,3 +1243,54 @@ async fn ninerouter_backup_imports_accounts_without_leaking_secrets() {
     let r = e.http.post(url("/preview")).bearer_auth(&member).json(&backup).send().await.unwrap();
     assert_eq!(r.status(), 403);
 }
+
+/// An unsigned token shaped like a ChatGPT access token, for a made-up workspace member.
+fn fake_chatgpt_token(workspace: &str, user: &str) -> String {
+    use base64::Engine;
+    let claims = json!({"https://api.openai.com/auth": {"chatgpt_account_id": workspace, "chatgpt_user_id": user}});
+    format!("e30.{}.sig", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string()))
+}
+
+#[tokio::test]
+async fn ninerouter_import_tells_workspace_members_apart_and_maps_regions() {
+    let e = setup().await;
+    let member = |id: &str, email: &str, user: &str| {
+        json!({"id": id, "provider": "codex", "authType": "oauth", "email": email, "accessToken": fake_chatgpt_token("team-1", user), "refreshToken": format!("refresh-{user}"), "expiresAt": "2030-01-01T00:00:00Z", "providerSpecificData": {"chatgptAccountId": "team-1"}})
+    };
+    let env = &e;
+    let preview = |file: Value| async move {
+        let v: Value = env.http.post(format!("{}/admin/api/import/9router/preview", env.gw)).bearer_auth(&env.admin).json(&file).send().await.unwrap().json().await.unwrap();
+        v
+    };
+    let status = |v: &Value, name: &str| v["items"].as_array().unwrap().iter().find(|i| i["name"] == name).map(|i| i["status"].as_str().unwrap().to_string()).unwrap_or_default();
+
+    let first = json!({"providerConnections": [member("m1", "ana@team.test", "user-ana")]});
+    let r = e.admin_post("/import/9router", json!({"file": first, "keys": ["c0"]})).await;
+    assert_eq!(r["imported"], 1);
+
+    let later = json!({"providerConnections": [
+        member("m2", "budi@team.test", "user-budi"),
+        member("m3", "ana@team.test", "user-ana"),
+    ]});
+    let v = preview(later.clone()).await;
+    assert_eq!(status(&v, "budi@team.test"), "ready", "another member of the same workspace is a different account");
+    assert_eq!(status(&v, "ana@team.test"), "in_keiko", "the same person signed in again is the same account");
+
+    let regions = json!({"providerConnections": [
+        {"id": "x1", "provider": "xiaomi-tokenplan", "authType": "apikey", "name": "Xiaomi China", "apiKey": "xm-fake-1", "providerSpecificData": {"region": "cn"}},
+        {"id": "x2", "provider": "xiaomi-tokenplan", "authType": "apikey", "name": "Xiaomi Mars", "apiKey": "xm-fake-2", "providerSpecificData": {"region": "mars"}},
+        {"id": "x3", "provider": "openai", "authType": "apikey", "name": "OpenAI with region", "apiKey": "oa-fake-3", "providerSpecificData": {"region": "eu"}},
+        {"id": "x4", "provider": "groq", "authType": "apikey", "name": "Groq with project", "apiKey": "gq-fake-4", "providerSpecificData": {"projectId": "p-1"}},
+    ]});
+    let v = preview(regions.clone()).await;
+    assert_eq!(status(&v, "Xiaomi China"), "ready");
+    for name in ["Xiaomi Mars", "OpenAI with region", "Groq with project"] {
+        assert_eq!(status(&v, name), "unsupported", "{name}");
+    }
+    let reason = v["items"].as_array().unwrap().iter().find(|i| i["name"] == "Groq with project").unwrap()["reason"].as_str().unwrap().to_string();
+    assert!(reason.contains("project ID"), "{reason}");
+    e.admin_post("/import/9router", json!({"file": regions, "keys": ["c0"]})).await;
+    let conns = e.admin_get("/connections").await;
+    let xiaomi = conns.as_array().unwrap().iter().find(|c| c["name"] == "Xiaomi China").unwrap();
+    assert_eq!(xiaomi["base_url_override"], "https://token-plan-cn.xiaomimimo.com/v1/chat/completions");
+}

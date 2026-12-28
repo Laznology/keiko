@@ -8,6 +8,8 @@
 //! and base URLs and proxies are checked before they are saved.
 
 use axum::body::Bytes;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use axum::extract::State;
 use axum::Json;
 use chrono::{DateTime, TimeZone, Utc};
@@ -26,6 +28,25 @@ const MAX_ENTRIES: usize = 5_000;
 const NODE_PREFIXES: [&str; 3] = ["openai-compatible-", "anthropic-compatible-", "custom-embedding-"];
 const RELAY_PROXIES: [&str; 4] = ["vercel", "cloudflare", "deno", "netlify"];
 const MODEL_KINDS: [&str; 7] = ["llm", "embedding", "image", "tts", "stt", "video", "systemone"];
+/// Settings 9router keeps beside an account that change where its requests go. An account
+/// that has one Keiko can't map is left out rather than sent to the wrong place.
+const ENDPOINT_SETTINGS: [(&str, &str); 9] = [
+    ("region", "region"),
+    ("accountId", "account ID"),
+    ("azureEndpoint", "Azure endpoint"),
+    ("apiVersion", "API version"),
+    ("deployment", "deployment"),
+    ("location", "location"),
+    ("projectId", "project ID"),
+    ("orgId", "organization ID"),
+    ("profileArn", "profile ARN"),
+];
+/// Xiaomi token plan regions, from 9router's `xiaomi-tokenplan` registry entry.
+const XIAOMI_TOKENPLAN_REGIONS: [(&str, &str); 3] = [
+    ("sgp", "https://token-plan-sgp.xiaomimimo.com/v1/chat/completions"),
+    ("cn", "https://token-plan-cn.xiaomimimo.com/v1/chat/completions"),
+    ("ams", "https://token-plan-ams.xiaomimimo.com/v1/chat/completions"),
+];
 
 /// What the import would do with one account.
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,6 +126,7 @@ struct Known {
     secret: Option<String>,
     refresh: Option<String>,
     account: Option<String>,
+    person: Option<String>,
 }
 
 fn bad_file() -> ApiError {
@@ -176,6 +198,26 @@ fn account_proxy(psd: Option<&Map<String, Value>>, pools: &HashMap<&str, &Map<St
 
 fn account_id(raw: Option<&str>) -> Option<String> {
     raw.filter(|id| id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).map(str::to_string)
+}
+
+/// Who a ChatGPT sign-in belongs to. `chatgpt_account_id` names the workspace, which every
+/// member of a Team or Business plan shares, so the person comes from the user id in the
+/// token, or the email. The claims are read without checking the signature: they only tell
+/// two accounts apart and grant nothing.
+fn chatgpt_person(token: Option<&str>) -> Option<String> {
+    let claims: Value = token?.split('.').nth(1).and_then(|p| URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok()).and_then(|b| serde_json::from_slice(&b).ok())?;
+    let auth = &claims["https://api.openai.com/auth"];
+    let person = [&auth["chatgpt_user_id"], &auth["user_id"], &claims["https://api.openai.com/profile"]["email"], &claims["email"]]
+        .into_iter()
+        .find_map(|v| v.as_str().map(str::trim).filter(|v| !v.is_empty()))
+        .map(str::to_lowercase);
+    person
+}
+
+/// The first endpoint setting in an account's 9router data, with its readable name.
+fn endpoint_setting(psd: Option<&Map<String, Value>>) -> Option<(&'static str, &str)> {
+    let psd = psd?;
+    ENDPOINT_SETTINGS.iter().find_map(|(key, name)| text(psd, key).map(|v| (*name, v)))
 }
 
 /// Reads the backup and decides, account by account, what an import would do.
@@ -312,6 +354,7 @@ fn plan(s: &AppState, file: &Value, existing: &Existing) -> Result<Plan, ApiErro
             import_ref: text(c, "id").filter(|id| id.len() <= 200).map(|id| format!("9router:{id}")),
             node: new_node.clone(),
         };
+        let mut person: Option<String> = None;
         match item.kind {
             "api_key" => match text(c, "apiKey") {
                 Some(k) => conn.secret = Some(k.to_string()),
@@ -340,9 +383,11 @@ fn plan(s: &AppState, file: &Value, existing: &Existing) -> Result<Plan, ApiErro
                 if keiko_id == codex::PROVIDER {
                     conn.token_url = Some(codex::token_url(s));
                     conn.client_id = Some(codex::CLIENT_ID);
-                    if let Some(id) = account_id(psd.and_then(|p| text(p, "chatgptAccountId"))) {
+                    let workspace = psd.and_then(|p| text(p, "workspaceId").or(text(p, "chatgptAccountId")).or(text(p, "accountId")));
+                    if let Some(id) = account_id(workspace) {
                         conn.headers = json!({ codex::ACCOUNT_HEADER: id });
                     }
+                    person = chatgpt_person(text(c, "idToken")).or_else(|| chatgpt_person(conn.secret.as_deref())).or_else(|| text(c, "email").map(str::to_lowercase));
                 } else {
                     conn.token_url = Some(claude::token_url(s));
                     conn.client_id = Some(claude::CLIENT_ID);
@@ -379,6 +424,23 @@ fn plan(s: &AppState, file: &Value, existing: &Existing) -> Result<Plan, ApiErro
                 }
             }
         }
+        if conn.auth_type != "oauth" {
+            if let Some((name, value)) = endpoint_setting(psd) {
+                let region = XIAOMI_TOKENPLAN_REGIONS.iter().find(|(r, _)| *r == value);
+                match (keiko_id.as_str(), name, region) {
+                    ("xiaomi-tokenplan", "region", Some((_, url))) => {
+                        if conn.base_url.is_none() {
+                            conn.base_url = Some(url.to_string());
+                        }
+                        item.notes.push(format!("Uses the {value} region."));
+                    }
+                    _ => {
+                        items.push(unsupported(item, format!("It uses a {name} setting from 9router that Keiko can't carry over yet.")));
+                        continue;
+                    }
+                }
+            }
+        }
         match account_proxy(psd, &pools) {
             Ok(Some(p)) => {
                 conn.proxy = Some(p);
@@ -391,12 +453,15 @@ fn plan(s: &AppState, file: &Value, existing: &Existing) -> Result<Plan, ApiErro
             }
         }
 
-        let identity = conn.secret.clone().or(conn.refresh.clone()).or_else(|| conn.headers.get(codex::ACCOUNT_HEADER).and_then(Value::as_str).map(|a| format!("account:{a}"))).unwrap_or_else(|| "no-key".into());
         let account = conn.headers.get(codex::ACCOUNT_HEADER).and_then(Value::as_str);
+        let identity = conn.secret.clone().or(conn.refresh.clone()).or_else(|| Some(format!("account:{}:{}", account?, person.as_deref()?))).unwrap_or_else(|| "no-key".into());
         let known = existing.accounts.get(&keiko_id).and_then(|list| {
             list.iter().find(|k| match conn.auth_type {
                 "none" => k.secret.is_none() && k.refresh.is_none(),
-                _ => (conn.secret.is_some() && k.secret == conn.secret) || (conn.refresh.is_some() && k.refresh == conn.refresh) || (account.is_some() && k.account.as_deref() == account),
+                _ => {
+                    let same_person = account.is_some() && k.account.as_deref() == account && person.is_some() && k.person == person;
+                    (conn.secret.is_some() && k.secret == conn.secret) || (conn.refresh.is_some() && k.refresh == conn.refresh) || same_person
+                }
             })
         });
         if conn.import_ref.as_ref().map(|r| existing.refs.contains(r)).unwrap_or(false) {
@@ -437,7 +502,9 @@ async fn existing(s: &AppState) -> Result<Existing, ApiError> {
             e.refs.insert(r);
         }
         let account = headers.get(codex::ACCOUNT_HEADER).and_then(Value::as_str).map(str::to_string);
-        e.accounts.entry(provider).or_default().push(Known { name, secret: secret.and_then(|x| s.crypto.decrypt(&x)), refresh: refresh.and_then(|x| s.crypto.decrypt(&x)), account });
+        let secret = secret.and_then(|x| s.crypto.decrypt(&x));
+        let person = if provider == codex::PROVIDER { chatgpt_person(secret.as_deref()).or_else(|| name.contains('@').then(|| name.trim().to_lowercase())) } else { None };
+        e.accounts.entry(provider).or_default().push(Known { name, secret, refresh: refresh.and_then(|x| s.crypto.decrypt(&x)), account, person });
     }
     Ok(e)
 }
@@ -547,6 +614,25 @@ mod tests {
         assert_eq!(when(Some(&json!(1_800_000_000))), t);
         assert_eq!(when(Some(&json!(1_800_000_000_000_i64))), t);
         assert_eq!(when(Some(&json!(true))), None);
+    }
+
+    #[test]
+    fn a_chatgpt_person_is_the_user_not_the_workspace() {
+        let token = |claims: Value| format!("x.{}.y", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let a = token(json!({"https://api.openai.com/auth": {"chatgpt_account_id": "team-1", "chatgpt_user_id": "user-A"}}));
+        let b = token(json!({"https://api.openai.com/auth": {"chatgpt_account_id": "team-1", "chatgpt_user_id": "user-B"}}));
+        assert_eq!(chatgpt_person(Some(&a)).as_deref(), Some("user-a"));
+        assert_ne!(chatgpt_person(Some(&a)), chatgpt_person(Some(&b)));
+        assert_eq!(chatgpt_person(Some(&token(json!({"email": "Me@Example.test"})))).as_deref(), Some("me@example.test"));
+        assert_eq!(chatgpt_person(Some("not-a-jwt")), None);
+    }
+
+    #[test]
+    fn endpoint_settings_are_found() {
+        let psd = json!({"baseUrl": "https://x", "region": "cn"});
+        assert_eq!(endpoint_setting(psd.as_object()), Some(("region", "cn")));
+        assert_eq!(endpoint_setting(json!({"baseUrl": "https://x", "chatgptAccountId": "a"}).as_object()), None);
+        assert_eq!(endpoint_setting(json!({"region": ""}).as_object()), None);
     }
 
     #[test]
