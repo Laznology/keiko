@@ -6,6 +6,7 @@ Data yang diturunkan dari repo asli (commit `e6214d7`, v0.6.5):
 
 - `catalog/providers.json`: id, alias, base URL, format, header dan daftar model dari `open-sse/providers/registry/*.js`.
 - `catalog/pricing.json`: tabel harga dari `open-sse/providers/pricing.js`.
+- `catalog/router_caps.json`: `contextLength` per model di registry provider, serta entri persis `PROVIDER_CAPABILITIES` dan `MODEL_CAPABILITIES` dari `open-sse/providers/capabilities.js`, diekstrak statis oleh `scripts/extract-capabilities.mjs` (pola nama dan nilai bawaan tidak ikut).
 - Aturan klasifikasi error dan cooldown di `crates/nr-core/src/errors.rs` mengikuti `open-sse/config/errorConfig.js`.
 - `dashboard/public/providers/*`: logo provider dari `public/providers/` di repo asli. Logo tetap milik masing-masing provider dan dipakai hanya untuk menandai providernya.
 - Filter `dedup-log` dan tahap normalize RTK di `crates/nr-core/src/rtk.rs` mengikuti `open-sse/rtk/`.

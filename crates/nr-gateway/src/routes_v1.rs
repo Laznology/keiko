@@ -198,8 +198,10 @@ pub fn model_ids(state: &AppState, key: Option<&crate::auth::VirtualKey>) -> Vec
 }
 
 /// One `/v1/models` entry. Besides the OpenAI fields it carries what a harness needs to
-/// pick settings: context window, output limit, input and output modalities, and the
-/// reasoning levels the provider accepts. Fields the metadata source lacks are left out.
+/// pick settings: the input limit (`max_input_tokens`, also given as `context_window`),
+/// the output limit, input and output modalities, and the reasoning levels the provider
+/// accepts. `limits_from_maker` lists the fields that are the model maker's figures
+/// rather than the serving provider's. Fields no source has are left out.
 pub fn model_card(rt: &crate::state::Runtime, id: &str, owner: &str) -> Value {
     use nr_core::model::{resolve, Resolved};
     let mut card = json!({"id": id, "object": "model", "created": 0, "owned_by": owner});
@@ -208,9 +210,13 @@ pub fn model_card(rt: &crate::state::Runtime, id: &str, owner: &str) -> Value {
     let def = rt.catalog.get(&provider).and_then(|p| p.models.iter().find(|m| m.id == listed).or_else(|| p.models.iter().find(|m| m.id == model)));
     let meta = def.and_then(|m| m.meta.clone()).or_else(|| rt.catalog.model_meta(&provider, &model));
     if let Some(ctx) = def.and_then(|m| m.context()).or_else(|| meta.as_ref().and_then(|m| m.context)) {
+        card["max_input_tokens"] = json!(ctx);
         card["context_window"] = json!(ctx);
     }
     let Some(meta) = meta else { return card };
+    if !meta.maker.is_empty() {
+        card["limits_from_maker"] = json!(meta.maker);
+    }
     if let Some(v) = meta.max_output {
         card["max_output_tokens"] = json!(v);
     }

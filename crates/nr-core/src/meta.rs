@@ -8,7 +8,7 @@
 //! `None` and is shown as unknown.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub const EMBEDDED_META: &str = include_str!("../../../catalog/model_meta.json");
 
@@ -33,9 +33,10 @@ pub struct ReasoningMeta {
     pub fixed: Option<String>,
 }
 
-/// Metadata for one model. Every field is optional because the source may lack it.
+/// Metadata for one model. Every field is optional because the sources may lack it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelMeta {
+    /// Input limit: the most tokens the prompt can hold. The answer's limit is `max_output`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,13 +49,27 @@ pub struct ModelMeta {
     pub output: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningMeta>,
-    /// Entry in the source list that the values came from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub src: Option<String>,
-    /// `maker` when the values come from the model maker's own listing rather than
-    /// from the provider that serves it; the serving provider may cap them lower.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via: Option<String>,
+    /// Source of each field, such as `codex-models:gpt-6-astra` or
+    /// `litellm:github_copilot/gpt-5.6-sol`. A field named here but empty above was
+    /// stated as absent, for example a source saying the model does not reason.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub src: BTreeMap<String, String>,
+    /// Fields that came from the model maker's own figure rather than from the provider
+    /// that serves the model; that provider may allow less.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maker: Vec<String>,
+}
+
+impl ModelMeta {
+    /// `true` when the field's value is the model maker's figure.
+    pub fn from_maker(&self, field: &str) -> bool {
+        self.maker.iter().any(|f| f == field)
+    }
+
+    /// `true` when a source for the serving provider states that the model does not reason.
+    pub fn stated_not_reasoning(&self) -> bool {
+        self.reasoning.is_none() && self.src.contains_key("reasoning") && !self.from_maker("reasoning")
+    }
 }
 
 /// Where the table came from, for display.
@@ -152,13 +167,34 @@ mod tests {
         assert_eq!(family("google/Gemini-3.1-Pro-Preview"), "gemini-3-1-pro");
     }
 
+    /// A limit the serving provider states (Codex list, 9router's registry or provider
+    /// entry) must never be replaced by the model maker's figure.
+    #[test]
+    fn provider_stated_limits_win_over_the_makers() {
+        let t = MetaTable::embedded();
+        let router: serde_json::Value = serde_json::from_str(include_str!("../../../catalog/router_caps.json")).unwrap();
+        let mut checked = 0;
+        for (key, stated) in router["registry_context"].as_object().unwrap() {
+            let Some((provider, model)) = key.split_once('/') else { continue };
+            let Some(m) = t.exact(provider, model) else { continue };
+            let src = m.src.get("context").map(String::as_str).unwrap_or("");
+            assert!(!m.from_maker("context"), "{key}: maker figure {:?} over stated {stated}", m.context);
+            assert!(src.starts_with("9router-registry:") || src.starts_with("codex-models:"), "{key}: context from {src}");
+            checked += 1;
+        }
+        assert!(checked > 100, "only {checked} registry rows checked");
+        assert_eq!(t.exact("kiro", "gpt-5.6-sol").and_then(|m| m.context), Some(272_000), "Kiro states 272K; the maker says 922K");
+        assert_eq!(t.exact("devin-cli", "gpt-5.5-high").and_then(|m| m.context), Some(200_000));
+        assert_eq!(t.exact("github", "gpt-6-astra").and_then(|m| m.context), Some(922_000), "a whole-window figure is read as input plus output");
+    }
+
     #[test]
     fn embedded_table_fills_codex_context() {
         let t = MetaTable::embedded();
         let m = t.exact("codex", "gpt-6.3-astra").expect("codex model listed");
         assert_eq!(m.context, Some(272_000), "Codex list: context_window");
         assert_eq!(t.exact("codex", "gpt-6.3-astra[1m]").and_then(|m| m.context), Some(872_000), "Codex list: max_context_window");
-        assert!(m.src.as_deref().is_some_and(|s| s.starts_with("codex-models:")));
+        assert!(m.src.get("context").is_some_and(|s| s.starts_with("codex-models:")));
         assert!(m.reasoning.as_ref().is_some_and(|r| r.levels.contains(&"high".to_string())));
         assert!(t.by_family("my-router/gpt-6.3-astra-thinking").is_some());
     }

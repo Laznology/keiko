@@ -98,7 +98,7 @@ pub fn apply(from: &Format, to: &Format, wanted: Option<&str>, meta: Option<&Mod
     let Some(wanted) = wanted else { return Applied::Untouched };
     let Some(meta) = meta else { return Applied::Level { asked: wanted.into(), sent: wanted.into() } };
     let Some(r) = meta.reasoning.as_ref() else {
-        if meta.via.is_none() && meta.src.is_some() {
+        if meta.stated_not_reasoning() {
             strip(to, body);
             return Applied::Removed;
         }
@@ -210,7 +210,7 @@ mod tests {
     }
 
     fn meta(r: Option<ReasoningMeta>) -> ModelMeta {
-        ModelMeta { reasoning: r, src: Some("x".into()), ..Default::default() }
+        ModelMeta { reasoning: r, src: [("reasoning".to_string(), "x".to_string())].into(), ..Default::default() }
     }
 
     #[test]
@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(apply(&Format::Openai, &Format::Openai, Some("high"), Some(&meta(None)), &mut b), Applied::Removed);
         assert!(b.get("reasoning_effort").is_none());
         let mut b = json!({"reasoning_effort": "high"});
-        let via_maker = ModelMeta { via: Some("maker".into()), ..meta(None) };
+        let via_maker = ModelMeta { maker: vec!["reasoning".into()], ..meta(None) };
         apply(&Format::Openai, &Format::Openai, Some("high"), Some(&via_maker), &mut b);
         assert_eq!(b["reasoning_effort"], "high");
     }

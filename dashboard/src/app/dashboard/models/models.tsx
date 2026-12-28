@@ -61,7 +61,7 @@ export function Models() {
     },
     { head: "Provider", cell: (m) => m.provider_name },
     { head: "Type", cell: (m) => kinds.find(([k]) => k === m.kind)?.[1] ?? m.kind },
-    { head: "Context", end: true, cell: (m) => <Context value={m.context_window} meta={m.meta} /> },
+    { head: "Input limit", end: true, cell: (m) => <Context value={m.context_window} meta={m.meta} /> },
     { head: "In → out", cell: (m) => <Modalities meta={m.meta} /> },
     { head: "Reasoning", cell: (m) => <Reasoning meta={m.meta} /> },
     { head: "Input / 1M", end: true, cell: (m) => price(m.pricing?.input) },
@@ -144,15 +144,15 @@ export function Models() {
       />
       {models.data?.meta_source && (
         <p className="mt-3 text-xs text-muted-foreground">
-          Context, input and output, and reasoning levels come from{" "}
-          <a href={models.data.meta_source.url} target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">
-            LiteLLM&apos;s model list
-          </a>
-          , and for models from the ChatGPT sign-in from{" "}
+          Input limit is the most tokens a prompt can hold; the answer&apos;s limit is in its tooltip. Limits, input and output, and reasoning come from the most specific source first:{" "}
           <a href="https://github.com/openai/codex/blob/main/codex-rs/models-manager/models.json" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">
             OpenAI&apos;s Codex model list
-          </a>
-          , synced {models.data.meta_source.synced_at}. Unknown means the source has no value for that model. A context with ≈ is the model maker&apos;s figure.
+          </a>{" "}
+          for the ChatGPT sign-in, the provider&apos;s own entry in 9router, then{" "}
+          <a href={models.data.meta_source.url} target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">
+            LiteLLM&apos;s model list
+          </a>{" "}
+          (synced {models.data.meta_source.synced_at}). ≈ marks the model maker&apos;s figure where the serving provider states none. Unknown means no source has a value.
         </p>
       )}
       {total > PAGE && (

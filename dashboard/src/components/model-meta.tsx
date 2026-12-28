@@ -25,6 +25,22 @@ const LEVEL_NAMES: Record<string, string> = { none: "None", minimal: "Minimal", 
 
 const unknown = <span className="text-muted-foreground">Unknown</span>;
 
+/** Readable name for where a figure came from. */
+function sourceName(src?: string) {
+  if (!src) return "this model's settings";
+  const [kind, key] = src.split(/:(.*)/s);
+  const note = src.endsWith("(window minus output)") ? ", read as the window minus the answer's limit" : "";
+  if (kind === "codex-models") return `OpenAI's Codex model list (${key})`;
+  if (kind === "9router-registry") return `the provider's entry in 9router's registry${note}`;
+  if (kind === "9router-caps") return `9router's limits for this provider${note}`;
+  if (kind === "9router-model") return "9router's figure for the model";
+  if (kind === "litellm") return `LiteLLM's list (${key?.replace(" (window minus output)", "")})${note}`;
+  return src;
+}
+
+const maker = (meta: ModelMeta | null | undefined, ...fields: string[]) => fields.some((f) => meta?.maker?.includes(f));
+const approx = <span className="text-muted-foreground">≈ </span>;
+
 function words(list: string[]) {
   return list.map((m) => MODALITIES[m]?.[1] ?? m).join(", ");
 }
@@ -48,13 +64,15 @@ export function Modalities({ meta }: { meta?: ModelMeta | null }) {
   const input = meta?.input ?? [];
   const output = meta?.output ?? [];
   if (!input.length && !output.length) return unknown;
-  const label = `Input: ${input.length ? words(input) : "unknown"}. Output: ${output.length ? words(output) : "unknown"}.`;
+  const guessed = maker(meta, "input", "output");
+  const label = `Input: ${input.length ? words(input) : "unknown"}. Output: ${output.length ? words(output) : "unknown"}.${guessed ? " From the model maker's figures; this provider may accept less." : ""}`;
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <span tabIndex={0} className="inline-flex items-center gap-1.5 rounded-sm whitespace-nowrap outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
           <span className="sr-only">{label}</span>
           <span aria-hidden className="inline-flex items-center gap-1.5">
+            {guessed && approx}
             {input.length ? <Icons list={input} /> : <span className="text-muted-foreground">?</span>}
             <ArrowRight className="size-3 text-muted-foreground" />
             {output.length ? <Icons list={output} /> : <span className="text-muted-foreground">?</span>}
@@ -88,10 +106,13 @@ export function Reasoning({ meta }: { meta?: ModelMeta | null }) {
     short = named.length === 1 ? first : `${first} to ${last}`;
     detail = `Accepts ${named.join(", ")}.${r.levels.includes("none") ? " Can turn reasoning off." : " Cannot turn reasoning off."}${r.default ? ` Default ${LEVEL_NAMES[r.default] ?? r.default}.` : ""} Other levels are moved to the nearest one.`;
   }
+  const guessed = maker(meta, "reasoning", "reasoning_levels");
+  if (guessed) detail += " These levels are the model maker's; this provider may accept fewer.";
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span tabIndex={0} className="rounded-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
+        <span tabIndex={0} className="rounded-sm whitespace-nowrap outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
+          {guessed && approx}
           <Tag>{short}</Tag>
           <span className="sr-only"> {detail}</span>
         </span>
@@ -101,22 +122,21 @@ export function Reasoning({ meta }: { meta?: ModelMeta | null }) {
   );
 }
 
-/** Context window, with where the figure came from in a tooltip. */
+/** Input limit, with where the figure came from and the output limit in a tooltip. */
 export function Context({ value, meta }: { value: number | null; meta?: ModelMeta | null }) {
   if (!value) return unknown;
-  const maker = meta?.via === "maker";
-  const codex = meta?.src?.startsWith("codex-models:");
-  const fromSource = meta?.context === value && meta?.src;
-  let detail = !fromSource ? "Set on this model." : codex ? "From OpenAI's Codex model list for the ChatGPT plan. The window also holds the answer, so the prompt gets a little less." : `From LiteLLM's model list, entry ${meta?.src}.`;
-  if (fromSource && maker) detail += " This is the model maker's limit; this provider may allow less.";
-  if (fromSource && !codex && meta?.max_output) detail += ` Up to ${num(meta.max_output)} output tokens.`;
+  const fromMeta = meta?.context === value;
+  const guessed = fromMeta && maker(meta, "context");
+  let detail = fromMeta ? `Up to ${num(value)} tokens of input, from ${sourceName(meta?.src?.context)}.` : `Up to ${num(value)} tokens of input, set on this model.`;
+  if (meta?.max_output) detail += ` The answer can add up to ${num(meta.max_output)} more.`;
+  if (guessed) detail += " This is the model maker's limit; this provider may allow less.";
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <span tabIndex={0} className="rounded-sm whitespace-nowrap tabular-nums outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
-          {maker && <span className="text-muted-foreground">≈ </span>}
+          {guessed && approx}
           {num(value)}
-          <span className="sr-only"> tokens. {detail}</span>
+          <span className="sr-only"> input tokens. {detail}</span>
         </span>
       </TooltipTrigger>
       <TooltipContent className="max-w-72">{detail}</TooltipContent>

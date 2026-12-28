@@ -160,10 +160,13 @@ function reasoning(v) {
   return r;
 }
 
-/** One model's record, leaving out what the source does not say. */
-function record(key, v, exact) {
-  const m = { src: key };
-  if (!exact) m.via = "maker";
+/**
+ * What one LiteLLM entry says, as a partial record. `context` is the input limit
+ * (`max_input_tokens`): the most tokens the prompt can hold, with the answer's limit in
+ * `max_output`. `reasoning` is `null` when the entry says the model does not reason.
+ */
+function fromLiteLLM(v) {
+  const m = {};
   if (Number.isFinite(v.max_input_tokens)) m.context = v.max_input_tokens;
   else if (Number.isFinite(v.max_tokens) && ["chat", "responses", "embedding"].includes(v.mode)) m.context = v.max_tokens;
   if (Number.isFinite(v.max_output_tokens)) m.max_output = v.max_output_tokens;
@@ -171,14 +174,79 @@ function record(key, v, exact) {
   const o = outputs(v);
   if (i.length) m.input = i;
   if (o.length) m.output = o;
-  const r = reasoning(v);
-  if (r) m.reasoning = r;
+  m.reasoning = reasoning(v);
   return m;
+}
+
+/**
+ * What a 9router capability entry says. Its `contextWindow` is the prompt limit the
+ * router enforces (9router fills it from a provider's `maxInputTokens` where it has one).
+ * Modalities and reasoning count only when the entry names them, because 9router's
+ * defaults are guesses.
+ */
+function fromRouter(c) {
+  const m = {};
+  if (Number.isFinite(c.contextWindow)) m.context = c.contextWindow;
+  if (Number.isFinite(c.maxOutput)) m.max_output = c.maxOutput;
+  if (["vision", "pdf", "audioInput", "videoInput"].some((k) => k in c)) {
+    m.input = ["text", c.vision && "image", c.audioInput && "audio", c.videoInput && "video", c.pdf && "pdf"].filter(Boolean);
+  }
+  if (["imageOutput", "audioOutput"].some((k) => k in c)) m.output = ["text", c.imageOutput && "image", c.audioOutput && "audio"].filter(Boolean);
+  if ("reasoning" in c) {
+    if (!c.reasoning) m.reasoning = null;
+    else {
+      let levels = Array.isArray(c.thinkingLevels) ? ORDER.filter((l) => c.thinkingLevels.includes(l)) : [];
+      if (c.thinkingCanDisable === false) levels = levels.filter((l) => l !== "none");
+      m.reasoning = { levels };
+      if (c.thinkingCanDisable === false) m.reasoning.always_on = true;
+      if (c.thinkingFormat === "claude-adaptive") m.reasoning.adaptive = true;
+    }
+  }
+  return m;
+}
+
+const FIELDS = ["context", "max_output", "input", "output", "reasoning"];
+
+/**
+ * Merges partial records field by field, most specific first. `src` names the source of
+ * each field; `maker` lists the fields that came from the model maker's figure rather
+ * than from the provider that serves the model. Some sources publish the whole window
+ * (prompt plus answer) instead of the input limit; when a figure equals another source's
+ * input limit plus its output limit, the input limit is kept, so every row means the same.
+ */
+function merge(cands) {
+  const out = { src: {} };
+  const maker = [];
+  for (const f of FIELDS) {
+    const c = cands.find((x) => x.rec[f] !== undefined);
+    if (!c) continue;
+    if (c.rec[f] !== null) out[f] = c.rec[f];
+    out.src[f] = c.tag;
+    if (c.maker) maker.push(f);
+  }
+  if (out.reasoning && !out.reasoning.levels.length) {
+    const withLevels = cands.find((x) => x.rec.reasoning?.levels?.length);
+    if (withLevels) {
+      out.reasoning = { ...withLevels.rec.reasoning, ...out.reasoning, levels: withLevels.rec.reasoning.levels };
+      if (out.reasoning.always_on) out.reasoning.levels = out.reasoning.levels.filter((l) => l !== "none");
+      out.src.reasoning_levels = withLevels.tag;
+      if (withLevels.maker && !maker.includes("reasoning")) maker.push("reasoning_levels");
+    }
+  }
+  const split = cands.find((x) => x.tag.startsWith("litellm:") && Number.isFinite(x.rec.context) && Number.isFinite(x.rec.max_output) && x.rec.context + x.rec.max_output === out.context);
+  if (split) {
+    out.context = split.rec.context;
+    out.src.context += " (window minus output)";
+  }
+  if (maker.length) out.maker = maker;
+  return Object.keys(out.src).length ? out : null;
 }
 
 const read = async (src) => (src.startsWith("http") ? await (await fetch(src)).text() : fs.readFileSync(src, "utf8"));
 const raw = await read(arg);
 const codexModels = new Map(JSON.parse(await read(codexArg)).models.map((m) => [m.slug, m]));
+const data = JSON.parse(raw);
+delete data.sample_spec;
 
 /** Model name the Codex backend receives, as `upstream_model` in `codex.rs` derives it. */
 function codexSlug(id) {
@@ -187,29 +255,24 @@ function codexSlug(id) {
 }
 
 /**
- * Record from the Codex model list: `context_window` for the plain model and
- * `max_context_window` for the `[1m]` variant. Codex counts room for the answer inside
- * this window. The output limit, which the list does not give, comes from `fallback`.
+ * What the Codex model list says: `context_window` for the plain model and
+ * `max_context_window` for the `[1m]` variant. Both are input limits: with the 128K
+ * output they add up to the windows OpenAI publishes (272K + 128K = 400K, 872K + 128K =
+ * 1M). The output limit itself is not in the list.
  */
-function codexRecord(id, fallback) {
+function fromCodex(id) {
   const c = codexModels.get(codexSlug(id));
   if (!c) return null;
-  const extended = id.endsWith("[1m]");
-  const m = { src: `codex-models:${c.slug}` };
-  const ctx = extended ? (c.max_context_window ?? c.context_window) : c.context_window;
+  const m = {};
+  const ctx = id.endsWith("[1m]") ? (c.max_context_window ?? c.context_window) : c.context_window;
   if (Number.isFinite(ctx)) m.context = ctx;
-  if (Number.isFinite(fallback?.max_output)) m.max_output = fallback.max_output;
   if (c.input_modalities?.length) m.input = [...c.input_modalities];
   m.output = ["text"];
   const levels = ORDER.filter((l) => (c.supported_reasoning_levels ?? []).some((x) => x.effort === l));
-  if (levels.length) {
-    m.reasoning = { levels };
-    if (ORDER.includes(c.default_reasoning_level)) m.reasoning.default = c.default_reasoning_level;
-  }
-  return m;
+  m.reasoning = levels.length ? { levels } : null;
+  if (levels.length && ORDER.includes(c.default_reasoning_level)) m.reasoning.default = c.default_reasoning_level;
+  return { rec: m, tag: `codex-models:${c.slug}`, slug: c.slug };
 }
-const data = JSON.parse(raw);
-delete data.sample_spec;
 
 /** `provider\u0000tail` → key, where tail is the key without its provider prefix. */
 const served = new Map();
@@ -232,57 +295,85 @@ for (const [key, v] of Object.entries(data)) {
   }
 }
 
-/** Finds the LiteLLM entry for one catalog model. */
-function match(provider, model) {
+/** The LiteLLM entry for a model under the provider that serves it. */
+function served_entry(provider, model) {
   const id = model.toLowerCase();
   const base = variant(id).base;
   for (const p of SERVED_BY[provider] ?? []) {
     for (const t of [id, id.replace(/\[[^\]]*\]$/, ""), base, base.split("/").pop()]) {
       const key = served.get(`${p}\u0000${t}`);
-      if (key) return [key, true];
+      if (key) return key;
     }
   }
-  const m = makers.get(family(model));
-  return m ? [m.key, false] : null;
+  return null;
+}
+
+const router = JSON.parse(fs.readFileSync(path.join(root, "catalog/router_caps.json"), "utf8"));
+/** 9router's exact canonical entries, by model id and by family. */
+const routerModel = new Map();
+for (const [id, c] of Object.entries(router.model_caps)) {
+  routerModel.set(id.toLowerCase(), c);
+  if (!routerModel.has(`f:${family(id)}`)) routerModel.set(`f:${family(id)}`, c);
+}
+
+/** Every source for one catalog model, most specific first. */
+function candidates(provider, model) {
+  const out = [];
+  if (provider === "codex") {
+    const c = fromCodex(model);
+    if (c) out.push(c);
+  }
+  const key = `${provider}/${model}`;
+  if (Number.isFinite(router.registry_context[key])) out.push({ rec: { context: router.registry_context[key] }, tag: `9router-registry:${key}` });
+  if (router.provider_caps[key]) out.push({ rec: fromRouter(router.provider_caps[key]), tag: `9router-caps:${key}` });
+  const lk = served_entry(provider, model);
+  if (lk) out.push({ rec: fromLiteLLM(data[lk]), tag: `litellm:${lk}` });
+  const rm = routerModel.get(model.toLowerCase()) ?? routerModel.get(`f:${family(model)}`);
+  if (rm) out.push({ rec: fromRouter(rm), tag: "9router-model", maker: true });
+  const mk = makers.get(family(model));
+  if (mk) out.push({ rec: fromLiteLLM(data[mk.key]), tag: `litellm:${mk.key}`, maker: true });
+  return out;
 }
 
 const providers = JSON.parse(fs.readFileSync(path.join(root, "catalog/providers.json"), "utf8"));
 const models = {};
+const bySource = {};
 let total = 0;
-let found = 0;
-let exact = 0;
-let fromCodex = 0;
+let unknown = 0;
 for (const p of providers) {
   for (const m of p.models) {
     total += 1;
-    if (p.id === "codex") {
-      const hit = match(p.id, m.id);
-      const rec = codexRecord(m.id, hit ? record(hit[0], data[hit[0]], hit[1]) : null);
-      if (rec) {
-        found += 1;
-        exact += 1;
-        fromCodex += 1;
-        models[`${p.id}/${m.id}`] = rec;
-        continue;
-      }
+    const rec = merge(candidates(p.id, m.id));
+    if (!rec) {
+      unknown += 1;
+      continue;
     }
-    const hit = match(p.id, m.id);
-    if (!hit) continue;
-    found += 1;
-    if (hit[1]) exact += 1;
-    const rec = record(hit[0], data[hit[0]], hit[1]);
     const fixed = variant(m.id).effort;
     if (fixed && rec.reasoning) rec.reasoning = { ...rec.reasoning, fixed };
+    const kind = !rec.src.context ? "no_context" : (rec.maker ?? []).includes("context") ? "maker" : rec.src.context.split(":")[0];
+    bySource[kind] = (bySource[kind] ?? 0) + 1;
     models[`${p.id}/${m.id}`] = rec;
   }
 }
+
+/** Maker figures by family, for custom and imported models: 9router's canonical entry first, then LiteLLM. */
 const families = {};
-for (const [f, { key }] of [...makers].sort(([a], [b]) => a.localeCompare(b))) families[f] = record(key, data[key], false);
+const names = new Set([...makers.keys(), ...[...routerModel.keys()].filter((k) => k.startsWith("f:")).map((k) => k.slice(2))]);
+for (const f of [...names].sort()) {
+  const cands = [];
+  const rm = routerModel.get(`f:${f}`);
+  if (rm) cands.push({ rec: fromRouter(rm), tag: "9router-model", maker: true });
+  const mk = makers.get(f);
+  if (mk) cands.push({ rec: fromLiteLLM(data[mk.key]), tag: `litellm:${mk.key}`, maker: true });
+  const rec = merge(cands);
+  if (rec) families[f] = rec;
+}
 
 const out = {
   source: { name: "LiteLLM model_prices_and_context_window.json", url: SOURCE_URL, license: "MIT", synced_at: new Date().toISOString().slice(0, 10) },
   codex_source: { name: "OpenAI Codex models.json", url: CODEX_URL, license: "Apache-2.0" },
-  stats: { catalog_models: total, matched: found, matched_at_provider: exact, from_codex_list: fromCodex, unknown: total - found },
+  router_source: { name: "9router open-sse/providers", license: "MIT" },
+  stats: { catalog_models: total, context_by_source: bySource, unknown },
   models,
   families,
 };

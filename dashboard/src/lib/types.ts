@@ -202,17 +202,18 @@ export type Model = {
 /** Reasoning levels, weakest first, as the gateway names them. */
 export const reasoningLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
-/** Limits, modalities and reasoning from the model metadata. Fields the source lacks are missing. */
+/** Limits, modalities and reasoning from the model metadata. Fields the sources lack are missing. */
 export type ModelMeta = {
+  /** Input limit: the most tokens the prompt can hold. */
   context?: number;
   max_output?: number;
   input?: string[];
   output?: string[];
   reasoning?: { levels: string[]; default?: string; adaptive?: boolean; always_on?: boolean; fixed?: string };
-  /** Entry in the metadata source that the values came from. */
-  src?: string;
-  /** `maker` when the values are the model maker's own, not the serving provider's. */
-  via?: string;
+  /** Source of each field, such as `codex-models:gpt-6-astra` or `9router-registry:kiro/gpt-5.6-sol`. */
+  src?: Record<string, string>;
+  /** Fields that are the model maker's figures, not the serving provider's. */
+  maker?: string[];
 };
 
 export type MetaSource = { name: string; url: string; license: string; synced_at: string };

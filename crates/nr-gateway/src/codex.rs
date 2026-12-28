@@ -164,7 +164,7 @@ static META: LazyLock<nr_core::meta::MetaTable> = LazyLock::new(nr_core::meta::M
 /// lama: `max` hanya untuk model lite.
 fn codex_lists_max(model: &str) -> bool {
     [model, upstream_model(model)].iter().filter_map(|m| META.exact(PROVIDER, m)).any(|m| {
-        m.src.as_deref().is_some_and(|s| s.starts_with("codex-models:")) && m.reasoning.as_ref().is_some_and(|r| r.levels.iter().any(|l| l == "max"))
+        m.src.get("reasoning").is_some_and(|s| s.starts_with("codex-models:")) && m.reasoning.as_ref().is_some_and(|r| r.levels.iter().any(|l| l == "max"))
     })
 }
 
