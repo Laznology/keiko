@@ -155,6 +155,10 @@ export type Provider = {
   connection_count: number;
   /** Off means the gateway lists none of its models and refuses calls to them. */
   enabled: boolean;
+  /** What `enabled` would be without an admin's choice: on once it has an account, or needs none. */
+  enabled_by_default: boolean;
+  /** An admin has turned it on or off by hand. */
+  state_set: boolean;
   service_kinds: string[];
 };
 
@@ -192,7 +196,26 @@ export type Model = {
   disabled: boolean;
   provider_enabled: boolean;
   pricing: Price | null;
+  meta?: ModelMeta | null;
 };
+
+/** Reasoning levels, weakest first, as the gateway names them. */
+export const reasoningLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/** Limits, modalities and reasoning from the model metadata. Fields the source lacks are missing. */
+export type ModelMeta = {
+  context?: number;
+  max_output?: number;
+  input?: string[];
+  output?: string[];
+  reasoning?: { levels: string[]; default?: string; adaptive?: boolean; always_on?: boolean; fixed?: string };
+  /** Entry in the metadata source that the values came from. */
+  src?: string;
+  /** `maker` when the values are the model maker's own, not the serving provider's. */
+  via?: string;
+};
+
+export type MetaSource = { name: string; url: string; license: string; synced_at: string };
 
 export type PriceOverride = Price & { provider_id: string; model_id: string };
 

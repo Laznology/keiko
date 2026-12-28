@@ -1,9 +1,9 @@
 "use client";
 
 import { cn } from "cn";
-import { Search } from "lucide-react";
-import { useDeferredValue, useState } from "react";
-import { Empty, LoadError, Loading, Panel, State, Tag } from "@/components/data";
+import { LayoutGrid, List, Search } from "lucide-react";
+import { useDeferredValue, useEffect, useState } from "react";
+import { type Column, Empty, LoadError, Loading, Panel, State, Table, Tag } from "@/components/data";
 import { SelectInput } from "@/components/form";
 import { ProviderIcon } from "@/components/provider-icon";
 import { Segmented } from "@/components/segmented";
@@ -36,7 +36,57 @@ const views = [
 ] as const;
 type View = (typeof views)[number][0];
 
+const layouts = [
+  [
+    "grid",
+    <span key="grid" className="flex items-center gap-1.5">
+      <LayoutGrid aria-hidden className="size-4" />
+      <span className="sr-only sm:not-sr-only">Grid</span>
+    </span>,
+  ],
+  [
+    "list",
+    <span key="list" className="flex items-center gap-1.5">
+      <List aria-hidden className="size-4" />
+      <span className="sr-only sm:not-sr-only">List</span>
+    </span>,
+  ],
+] as const;
+type Layout = (typeof layouts)[number][0];
+const LAYOUT_KEY = "keiko.providers.layout";
+
 const connected = (p: Provider) => p.connection_count > 0 || (p.custom && p.auth_type === "none");
+
+/** Turned off by an admin, as opposed to off only because it has no account yet. */
+const turnedOff = (p: Provider) => !p.enabled && p.state_set;
+
+/** A connect button makes sense while the provider is on, or off only for lack of an account. */
+const canConnect = (p: Provider) => p.supported && (p.enabled || !p.state_set);
+
+/** The provider's state in a few words, so the reason it is off is never only a grey switch. */
+function Status({ provider: p, short }: { provider: Provider; short?: boolean }) {
+  if (turnedOff(p)) return <State tone="off">{short ? "Turned off" : "Turned off, hidden from model lists"}</State>;
+  if (!p.supported) return <State tone="off">Not supported yet</State>;
+  if (!p.enabled) return <State tone="off">{short ? "Off, no account yet" : "Off until an account is connected"}</State>;
+  if (connected(p)) return <State>{p.connection_count > 0 ? `${p.connection_count} ${p.connection_count === 1 ? "account" : "accounts"}` : "Ready"}</State>;
+  return <State>{p.state_set ? "On, no account yet" : "Ready, no account needed"}</State>;
+}
+
+/** Grid or list, remembered in this browser. */
+function useLayout(): [Layout, (l: Layout) => void] {
+  const [layout, setLayout] = useState<Layout>("grid");
+  useEffect(() => {
+    const saved = localStorage.getItem(LAYOUT_KEY);
+    if (saved === "grid" || saved === "list") setLayout(saved);
+  }, []);
+  return [
+    layout,
+    (l) => {
+      setLayout(l);
+      localStorage.setItem(LAYOUT_KEY, l);
+    },
+  ];
+}
 
 type Props = {
   query: { isPending: boolean; error: ApiError | null; refetch: () => unknown };
@@ -52,6 +102,7 @@ export function CatalogGrid({ query, providers, onConnect }: Props) {
   const { can } = useSession();
   const admin = can("admin");
   const [view, setView] = useState<View>("all");
+  const [layout, setLayout] = useLayout();
   const [kind, setKind] = useState("");
   const [access, setAccess] = useState("");
   const [text, setText] = useState("");
@@ -60,7 +111,7 @@ export function CatalogGrid({ query, providers, onConnect }: Props) {
   const send = useSend();
 
   const shown = providers
-    .filter((p) => (view === "connected" ? connected(p) : view === "off" ? !p.enabled : true))
+    .filter((p) => (view === "connected" ? connected(p) : view === "off" ? turnedOff(p) : true))
     .filter((p) => !kind || p.service_kinds.includes(kind))
     .filter((p) => !access || p.category === access)
     .filter((p) => !needle || p.name.toLowerCase().includes(needle) || p.id.includes(needle) || (p.alias ?? "").includes(needle))
@@ -108,6 +159,7 @@ export function CatalogGrid({ query, providers, onConnect }: Props) {
         <p role="status" className="text-muted-foreground sm:ms-auto">
           {shown.length === providers.length ? `${providers.length} providers` : `${shown.length} of ${providers.length} providers`}
         </p>
+        <Segmented label="Layout" value={layout} options={layouts} onChange={setLayout} />
       </div>
       {query.error && !providers.length ? (
         <Panel>
@@ -119,7 +171,7 @@ export function CatalogGrid({ query, providers, onConnect }: Props) {
         </Panel>
       ) : !shown.length ? (
         <Panel>
-          <Empty title={view === "off" && !needle ? "Every provider is on" : "No provider matches"}>{view === "off" && !needle ? "Providers you turn off are listed here." : "Try another name or clear the filters."}</Empty>
+          <Empty title={view === "off" && !needle ? "No provider is turned off" : "No provider matches"}>{view === "off" && !needle ? "Providers you turn off by hand are listed here. Providers without an account stay off on their own." : "Try another name or clear the filters."}</Empty>
         </Panel>
       ) : (
         groups.map(
@@ -131,13 +183,19 @@ export function CatalogGrid({ query, providers, onConnect }: Props) {
                     {title as string} <span className="tabular-nums">{(list as Provider[]).length}</span>
                   </h2>
                 )}
-                <ul className="grid grid-cols-[repeat(auto-fill,minmax(17rem,1fr))] gap-3">
-                  {(list as Provider[]).map((p) => (
-                    <li key={p.id}>
-                      <ProviderCard provider={p} admin={admin} onToggle={(on) => toggle(p, on)} onConnect={() => onConnect(p)} />
-                    </li>
-                  ))}
-                </ul>
+                {layout === "list" ? (
+                  <Panel>
+                    <Table className="min-w-[60rem] table-fixed" label={(title as string) || "Providers"} rows={list as Provider[]} rowKey={(p) => p.id} columns={listColumns(admin, toggle, onConnect)} />
+                  </Panel>
+                ) : (
+                  <ul className="grid grid-cols-[repeat(auto-fill,minmax(17rem,1fr))] gap-3">
+                    {(list as Provider[]).map((p) => (
+                      <li key={p.id}>
+                        <ProviderCard provider={p} admin={admin} onToggle={(on) => toggle(p, on)} onConnect={() => onConnect(p)} />
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </section>
             ),
         )
@@ -145,6 +203,58 @@ export function CatalogGrid({ query, providers, onConnect }: Props) {
       {confirmation}
     </div>
   );
+}
+
+/** Columns of the list layout: the same facts as a card, one provider per row. */
+function listColumns(admin: boolean, toggle: (p: Provider, on: boolean) => void, onConnect: (p: Provider) => void): Column<Provider>[] {
+  return [
+    {
+      head: "Provider",
+      className: "w-[26%]",
+      cell: (p) => (
+        <span className="flex items-center gap-3">
+          <ProviderIcon id={p.id} name={p.name} className={cn("size-8", !p.enabled && "opacity-50 grayscale")} />
+          <span className="min-w-0">
+            <span className={cn("block truncate font-medium", !p.enabled && "text-muted-foreground")}>{p.name}</span>
+            <span className="block truncate font-mono text-xs text-muted-foreground">{p.alias ?? p.id}/</span>
+          </span>
+        </span>
+      ),
+    },
+    {
+      head: "Offers",
+      className: "w-[30%]",
+      cell: (p) => (
+        <span className="flex flex-wrap gap-1.5">
+          {p.service_kinds
+            .map((k) => SERVICE_KINDS[k])
+            .filter(Boolean)
+            .map((o) => (
+              <Tag key={o}>{o}</Tag>
+            ))}
+          {p.has_free && <Tag>Free tier</Tag>}
+        </span>
+      ),
+    },
+    { head: "Models", end: true, className: "w-20", cell: (p) => <span className="tabular-nums">{p.model_count}</span> },
+    { head: "Status", className: "w-52", cell: (p) => <Status provider={p} short /> },
+    ...(admin
+      ? [
+          { head: "On", className: "w-16", cell: (p: Provider) => <Switch aria-label={`${p.name} on`} checked={p.enabled} onCheckedChange={(on) => toggle(p, on)} /> },
+          {
+            head: <span className="sr-only">Actions</span>,
+            end: true,
+            className: "w-36",
+            cell: (p: Provider) =>
+              canConnect(p) && (
+                <Button variant={connected(p) ? "ghost" : "outline"} size="sm" aria-label={`${connected(p) ? "Add an account to" : "Connect"} ${p.name}`} onClick={() => onConnect(p)}>
+                  {connected(p) ? "Add account" : "Connect"}
+                </Button>
+              ),
+          },
+        ]
+      : []),
+  ];
 }
 
 function ProviderCard({ provider: p, admin, onToggle, onConnect }: { provider: Provider; admin: boolean; onToggle: (on: boolean) => void; onConnect: () => void }) {
@@ -169,16 +279,8 @@ function ProviderCard({ provider: p, admin, onToggle, onConnect }: { provider: P
         <Tag>{p.model_count === 1 ? "1 model" : `${p.model_count} models`}</Tag>
       </div>
       <footer className="flex min-h-8 items-center justify-between gap-3 border-t pt-3 text-xs">
-        {!p.enabled ? (
-          <State tone="off">Off, hidden from model lists</State>
-        ) : isConnected ? (
-          <State>{p.connection_count > 0 ? `${p.connection_count} ${p.connection_count === 1 ? "account" : "accounts"}` : "Ready"}</State>
-        ) : !p.supported ? (
-          <State tone="off">Not supported yet</State>
-        ) : (
-          <State tone="off">Not connected</State>
-        )}
-        {admin && p.supported && p.enabled && (
+        <Status provider={p} short={!turnedOff(p)} />
+        {admin && canConnect(p) && (
           <Button variant={isConnected ? "ghost" : "outline"} size="sm" aria-label={`${isConnected ? "Add an account to" : "Connect"} ${p.name}`} onClick={onConnect}>
             {isConnected ? "Add account" : "Connect"}
           </Button>

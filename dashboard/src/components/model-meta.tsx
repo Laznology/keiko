@@ -1,0 +1,122 @@
+"use client";
+
+import { ArrowRight, AudioLines, Binary, FileText, Film, Image, ListOrdered, ShieldCheck, Type } from "lucide-react";
+import type { ComponentType, SVGProps } from "react";
+import { Tag } from "@/components/data";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { num } from "@/lib/format";
+import type { ModelMeta } from "@/lib/types";
+
+type Icon = ComponentType<SVGProps<SVGSVGElement>>;
+
+/** Icon and word for each modality the metadata names. */
+const MODALITIES: Record<string, [Icon, string]> = {
+  text: [Type, "Text"],
+  image: [Image, "Image"],
+  audio: [AudioLines, "Audio"],
+  video: [Film, "Video"],
+  pdf: [FileText, "PDF"],
+  embedding: [Binary, "Embedding"],
+  ranking: [ListOrdered, "Ranking"],
+  moderation: [ShieldCheck, "Moderation"],
+};
+
+const LEVEL_NAMES: Record<string, string> = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
+
+const unknown = <span className="text-muted-foreground">Unknown</span>;
+
+function words(list: string[]) {
+  return list.map((m) => MODALITIES[m]?.[1] ?? m).join(", ");
+}
+
+function Icons({ list }: { list: string[] }) {
+  return (
+    <span className="inline-flex items-center gap-1">
+      {list.map((m) => {
+        const [I] = MODALITIES[m] ?? [Type];
+        return <I key={m} aria-hidden className="size-3.5" />;
+      })}
+    </span>
+  );
+}
+
+/**
+ * What a model takes in and gives back, as icons with the words in a tooltip and for
+ * screen readers. Unknown when the metadata source has neither.
+ */
+export function Modalities({ meta }: { meta?: ModelMeta | null }) {
+  const input = meta?.input ?? [];
+  const output = meta?.output ?? [];
+  if (!input.length && !output.length) return unknown;
+  const label = `Input: ${input.length ? words(input) : "unknown"}. Output: ${output.length ? words(output) : "unknown"}.`;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span tabIndex={0} className="inline-flex items-center gap-1.5 rounded-sm whitespace-nowrap outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
+          <span className="sr-only">{label}</span>
+          <span aria-hidden className="inline-flex items-center gap-1.5">
+            {input.length ? <Icons list={input} /> : <span className="text-muted-foreground">?</span>}
+            <ArrowRight className="size-3 text-muted-foreground" />
+            {output.length ? <Icons list={output} /> : <span className="text-muted-foreground">?</span>}
+          </span>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+/**
+ * Reasoning support: the range of levels the provider accepts, a fixed level for a
+ * router's preset variant, or "Yes" when the model reasons but the source lists no levels.
+ */
+export function Reasoning({ meta }: { meta?: ModelMeta | null }) {
+  if (!meta) return unknown;
+  const r = meta.reasoning;
+  if (!r) return <span className="text-muted-foreground">No</span>;
+  let short: string;
+  let detail: string;
+  if (r.fixed) {
+    short = `Fixed ${LEVEL_NAMES[r.fixed] ?? r.fixed}`;
+    detail = `This variant always runs at ${LEVEL_NAMES[r.fixed] ?? r.fixed}; the level in a request is ignored.`;
+  } else if (!r.levels.length) {
+    short = "Yes";
+    detail = "The model reasons, but the source lists no adjustable levels. Keiko passes the requested level on as is.";
+  } else {
+    const named = r.levels.map((l) => LEVEL_NAMES[l] ?? l);
+    const [first = "", last = first] = [named[0], named[named.length - 1]];
+    short = named.length === 1 ? first : `${first} to ${last}`;
+    detail = `Accepts ${named.join(", ")}.${r.levels.includes("none") ? " Can turn reasoning off." : " Cannot turn reasoning off."}${r.default ? ` Default ${LEVEL_NAMES[r.default] ?? r.default}.` : ""} Other levels are moved to the nearest one.`;
+  }
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span tabIndex={0} className="rounded-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
+          <Tag>{short}</Tag>
+          <span className="sr-only"> {detail}</span>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-72">{detail}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+/** Context window, with where the figure came from in a tooltip. */
+export function Context({ value, meta }: { value: number | null; meta?: ModelMeta | null }) {
+  if (!value) return unknown;
+  const maker = meta?.via === "maker";
+  const from = meta?.context === value && meta?.src ? `From the metadata source, entry ${meta.src}.` : "Set on this model.";
+  const detail = maker ? `${from} This is the model maker's limit; this provider may allow less.` : from;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span tabIndex={0} className="rounded-sm whitespace-nowrap tabular-nums outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">
+          {maker && <span className="text-muted-foreground">≈ </span>}
+          {num(value)}
+          <span className="sr-only"> tokens. {detail}</span>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-72">{detail}</TooltipContent>
+    </Tooltip>
+  );
+}

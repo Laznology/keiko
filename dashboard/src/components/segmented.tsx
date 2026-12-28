@@ -1,9 +1,10 @@
 "use client";
 
 import { cn } from "cn";
+import type { ReactNode } from "react";
 
-/** One-of-few choice shown inline. Radio semantics, so arrow keys work. */
-export function Segmented<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: readonly (readonly [T, string])[]; onChange: (v: T) => void }) {
+/** One-of-few choice shown inline. Radio semantics, so arrow keys work. An option's content may be an icon with a hidden label. */
+export function Segmented<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: readonly (readonly [T, ReactNode])[]; onChange: (v: T) => void }) {
   return (
     <fieldset className="inline-flex h-9 rounded-md border border-input p-0.75">
       <legend className="sr-only">{label}</legend>

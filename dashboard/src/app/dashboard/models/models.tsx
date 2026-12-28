@@ -5,6 +5,7 @@ import { useDeferredValue, useState } from "react";
 import { CustomProviderImport } from "@/components/custom-provider-import";
 import { type Column, Empty, PageHeader, QueryTable, RowMenu, Tag } from "@/components/data";
 import { FormDialog, SelectField, SelectInput, TextField } from "@/components/form";
+import { Context, Modalities, Reasoning } from "@/components/model-meta";
 import { useSession } from "@/components/session";
 import { Button } from "@/components/ui/button";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
@@ -12,8 +13,8 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { useConfirm } from "@/components/use-confirm";
 import { gw, qs, useGet, useSend } from "@/lib/api";
-import { full, num } from "@/lib/format";
-import type { Model, PriceOverride, Provider } from "@/lib/types";
+import { full } from "@/lib/format";
+import type { MetaSource, Model, PriceOverride, Provider } from "@/lib/types";
 
 const PAGE = 100;
 const kinds = [["llm", "Chat"], ["embedding", "Embedding"], ["image", "Image"], ["tts", "Speech"], ["stt", "Transcription"], ["video", "Video"], ["systemone", "System One"]] as const;
@@ -27,7 +28,7 @@ export function Models() {
   const [open, setOpen] = useState<{ kind: "price"; model: Model } | { kind: "custom" | "import" }>();
   const [confirmation, ask] = useConfirm();
   const q = useDeferredValue(filter.text);
-  const models = useGet<{ total: number; models: Model[] }>(`/catalog/models${qs({ q, provider: filter.provider, kind: filter.kind, connected: filter.connected || undefined, limit: PAGE, offset })}`);
+  const models = useGet<{ total: number; models: Model[]; meta_source?: MetaSource }>(`/catalog/models${qs({ q, provider: filter.provider, kind: filter.kind, connected: filter.connected || undefined, limit: PAGE, offset })}`);
   const catalog = useGet<{ providers: Provider[] }>("/catalog/providers");
   const overrides = useGet<PriceOverride[]>("/pricing");
   const send = useSend();
@@ -60,7 +61,9 @@ export function Models() {
     },
     { head: "Provider", cell: (m) => m.provider_name },
     { head: "Type", cell: (m) => kinds.find(([k]) => k === m.kind)?.[1] ?? m.kind },
-    { head: "Context", end: true, cell: (m) => (m.context_window ? num(m.context_window) : <span className="text-muted-foreground">Unknown</span>) },
+    { head: "Context", end: true, cell: (m) => <Context value={m.context_window} meta={m.meta} /> },
+    { head: "In → out", cell: (m) => <Modalities meta={m.meta} /> },
+    { head: "Reasoning", cell: (m) => <Reasoning meta={m.meta} /> },
     { head: "Input / 1M", end: true, cell: (m) => price(m.pricing?.input) },
     { head: "Output / 1M", end: true, cell: (m) => price(m.pricing?.output) },
     { head: "Cached / 1M", end: true, cell: (m) => price(m.pricing?.cached) },
@@ -139,6 +142,15 @@ export function Models() {
         rowKey={(m) => `${m.provider}/${m.model}`}
         empty={<Empty title="No models found">{filter.connected ? "Only models from connected providers are shown. Turn that filter off to browse the full catalog." : "Try a different search."}</Empty>}
       />
+      {models.data?.meta_source && (
+        <p className="mt-3 text-xs text-muted-foreground">
+          Context, input and output, and reasoning levels come from{" "}
+          <a href={models.data.meta_source.url} target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">
+            LiteLLM&apos;s model list
+          </a>
+          , synced {models.data.meta_source.synced_at}. Unknown means the list has no value for that model. A context with ≈ is the model maker&apos;s figure.
+        </p>
+      )}
       {total > PAGE && (
         <div className="mt-4 flex items-center justify-end gap-3">
           <p className="text-muted-foreground">
