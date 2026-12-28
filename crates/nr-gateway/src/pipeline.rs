@@ -301,7 +301,7 @@ pub async fn attempt_all(
             }
         };
         let applied = if systemone { nr_core::reasoning::Applied::Untouched } else { nr_core::reasoning::apply(client_fmt, &up_fmt, wanted.as_deref(), rt.catalog.model_meta(&pdef.id, &cand.model).as_ref(), &mut body_up) };
-        let reasoning_sent = match applied {
+        let mut reasoning_sent = match applied {
             nr_core::reasoning::Applied::Level { sent, .. } => Some(sent),
             nr_core::reasoning::Applied::Removed => Some("unsupported".into()),
             nr_core::reasoning::Applied::Untouched => None,
@@ -325,6 +325,11 @@ pub async fn attempt_all(
             };
             let target = match built {
                 Ok(mut t) => {
+                    if reasoning_sent.as_deref().is_some_and(|l| l != "unsupported") {
+                        if let Some(actual) = nr_core::reasoning::requested(&up_fmt, &t.body) {
+                            reasoning_sent = Some(actual);
+                        }
+                    }
                     if let Some(p) = ctx.passthrough_path.as_ref().filter(|_| !systemone) {
                         let base = conn.as_ref().and_then(|c| c.base_url_override.clone()).or_else(|| pdef.base_url.clone()).unwrap_or_default();
                         t.url = executor::sibling_url(&base, p);

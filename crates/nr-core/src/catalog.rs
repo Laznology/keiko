@@ -184,6 +184,12 @@ impl Catalog {
         self.index.get(&key.to_lowercase()).map(|i| &self.providers[*i])
     }
 
+    /// Model milik satu provider untuk diubah, mis. menyesuaikan metadata dengan aturan executor-nya.
+    pub fn models_mut(&mut self, key: &str) -> Option<&mut Vec<ModelDef>> {
+        let i = *self.index.get(&key.to_lowercase())?;
+        Some(&mut self.providers[i].models)
+    }
+
     pub fn providers(&self) -> &[ProviderDef] {
         &self.providers
     }

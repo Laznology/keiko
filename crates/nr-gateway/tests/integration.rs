@@ -701,6 +701,17 @@ async fn chatgpt_sign_in_then_chat_through_codex() {
     let text = e.chat(&k, "cx/gpt-5.6-sol", true).await.text().await.unwrap();
     assert!(text.contains("Halo dari Codex") && text.contains("[DONE]"), "{text}");
 
+    let r = e.http.post(format!("{}/v1/chat/completions", e.gw)).bearer_auth(&k).json(&json!({"model": "cx/gpt-6-astra", "reasoning_effort": "max", "messages": [{"role": "user", "content": "x"}]})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-9r-reasoning-effort"], "xhigh", "header melaporkan level yang benar-benar dikirim ke Codex");
+    let sent = e.mock_state.bodies.lock().unwrap().iter().rev().find(|b| b.1["model"] == "gpt-6-astra").map(|b| b.1.clone()).unwrap();
+    assert_eq!(sent["reasoning"]["effort"], "xhigh");
+    let list: Value = e.http.get(format!("{}/v1/models", e.gw)).bearer_auth(&k).send().await.unwrap().json().await.unwrap();
+    let levels = |id: &str| list["data"].as_array().unwrap().iter().find(|m| m["id"] == id).map(|m| m["reasoning"]["levels"].clone()).unwrap();
+    assert!(!levels("cx/gpt-6-astra").as_array().unwrap().contains(&json!("max")), "{}", levels("cx/gpt-6-astra"));
+    let lite = levels("cx/gpt-6.3-astra");
+    assert!(lite.as_array().unwrap().contains(&json!("max")) && !lite.as_array().unwrap().contains(&json!("none")), "{lite}");
+
     let again: Value = e.chatgpt("ac_ok", json!({"connection_id": id})).await.json().await.unwrap();
     assert_eq!(again["id"], id);
     assert_eq!(e.admin_get("/connections").await.as_array().unwrap().len(), 1, "login ulang tidak menambah akun");

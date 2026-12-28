@@ -284,6 +284,13 @@ pub async fn load_runtime(db: &PgPool, crypto: &Crypto) -> anyhow::Result<Runtim
     for m in cms {
         catalog.add_custom_model(&m.provider_id, ModelDef { name: if m.display_name.is_empty() { m.model_id.clone() } else { m.display_name }, id: m.model_id, kind: m.kind, context_window: m.context_window, custom: true, meta: None });
     }
+    if let Some(models) = catalog.models_mut(crate::codex::PROVIDER) {
+        for m in models.iter_mut() {
+            if let Some(r) = m.meta.as_mut().and_then(|x| x.reasoning.as_mut()) {
+                r.levels = crate::codex::accepted_levels(&m.id, &r.levels);
+            }
+        }
+    }
     let mut pricing = PricingTable::embedded();
     let prices: Vec<PriceRow> = sqlx::query_as("SELECT provider_id, model_id, input, output, cached, reasoning, cache_creation FROM pricing_overrides").fetch_all(db).await?;
     for p in prices {

@@ -156,6 +156,26 @@ fn is_lite(body: &Value) -> bool {
     body.get("model").and_then(|m| m.as_str()).is_some_and(|m| LITE_MODELS.contains(&m)) && !has_web_search(body)
 }
 
+/// Level reasoning yang benar-benar sampai ke backend Codex untuk model ini, dari level
+/// yang diterima model menurut metadata. Ini aturan yang sama dengan [`prepare`] pada
+/// permintaan tanpa pencarian web: model lite tidak bisa `none` atau `minimal` (jadi
+/// `low`), model lain tidak bisa `max` (jadi `xhigh`).
+pub fn accepted_levels(model: &str, levels: &[String]) -> Vec<String> {
+    let lite = LITE_MODELS.contains(&upstream_model(model));
+    let mut out: Vec<String> = levels
+        .iter()
+        .map(|l| match l.as_str() {
+            "none" | "minimal" if lite => "low".to_string(),
+            "max" if !lite => "xhigh".to_string(),
+            l => l.to_string(),
+        })
+        .collect();
+    let order = nr_core::reasoning::ORDER;
+    out.sort_by_key(|l| order.iter().position(|o| o == l));
+    out.dedup();
+    out
+}
+
 fn upstream_model(model: &str) -> &str {
     let m = model.strip_suffix("[1m]").unwrap_or(model);
     if m == "codex-auto-review" { m } else { m.strip_suffix("-review").unwrap_or(m) }
@@ -276,5 +296,17 @@ mod tests {
         assert_eq!(b["input"].as_array().unwrap().len(), 3);
         assert_eq!(b["reasoning"]["effort"], "low");
         assert!(headers(None, &b).iter().any(|h| h.0.ends_with("responses-lite")));
+    }
+
+    #[test]
+    fn listed_levels_match_what_prepare_sends() {
+        let all: Vec<String> = ["none", "low", "medium", "high", "xhigh", "max"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(accepted_levels("gpt-6.3-astra[1m]", &all), ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(accepted_levels("gpt-5.5", &all), ["none", "low", "medium", "high", "xhigh"]);
+        for (model, level) in [("gpt-6.3-astra", "none"), ("gpt-5.5", "max"), ("gpt-5.5", "xhigh"), ("gpt-6-luna", "max")] {
+            let b = prepare(model, json!({"reasoning": {"effort": level}, "input": "x"}));
+            let sent = b["reasoning"]["effort"].as_str().unwrap().to_string();
+            assert!(accepted_levels(model, &all).contains(&sent), "{model} {level} -> {sent}");
+        }
     }
 }
