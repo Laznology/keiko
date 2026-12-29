@@ -11,18 +11,28 @@ import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdow
 import { useConfirm } from "@/components/use-confirm";
 import { useGet, useSend } from "@/lib/api";
 import { cost, day, inputDay, list, num } from "@/lib/format";
-import type { Project, Team, User, VirtualKey } from "@/lib/types";
+import type { KeyScope, Project, Team, User, VirtualKey } from "@/lib/types";
+
+const scopeLabels: Record<KeyScope, string> = { user: "User", team: "Team", project: "Project", organization: "Organization" };
 
 export function Keys() {
   const { can } = useSession();
   const editable = can("member");
   const keys = useGet<VirtualKey[]>("/keys");
   const teams = useGet<Team[]>("/teams");
+  const projects = useGet<Project[]>("/projects");
+  const users = useGet<User[]>("/users", { enabled: can("admin") });
   const [open, setOpen] = useState<VirtualKey | "new">();
   const [secret, setSecret] = useState<string>();
   const [confirmation, ask] = useConfirm();
   const run = useSend({ silent: true });
   const expired = (k: VirtualKey) => k.expires_at !== null && new Date(k.expires_at).getTime() < Date.now();
+  const ownerLabel = (k: VirtualKey) => {
+    if (k.scope === "team") return `Team: ${teams.data?.find((t) => t.id === k.team_id)?.name ?? (k.team_id ? "Unknown team" : "No team")}`;
+    if (k.scope === "project") return `Project: ${projects.data?.find((p) => p.id === k.project_id)?.name ?? (k.project_id ? "Unknown project" : "No project")}`;
+    if (k.scope === "organization") return "Organization";
+    return k.owner_email ?? "No owner";
+  };
 
   const columns: Column<VirtualKey>[] = [
     {
@@ -50,11 +60,11 @@ export function Keys() {
         ),
     },
     {
-      head: "Owner",
+      head: "Scope",
       cell: (k) => (
         <>
-          <span className="break-all">{k.owner_email ?? <span className="text-muted-foreground">None</span>}</span>
-          {k.team_id && <span className="block text-xs text-muted-foreground">{teams.data?.find((t) => t.id === k.team_id)?.name}</span>}
+          <span className="font-medium">{scopeLabels[k.scope]}</span>
+          <span className="block text-xs break-all text-muted-foreground">{ownerLabel(k)}</span>
         </>
       ),
     },
@@ -103,7 +113,7 @@ export function Keys() {
 
   return (
     <>
-      <PageHeader title="Virtual keys" intro="Give each app or person its own key, with its own models, limits and budget.">
+      <PageHeader title="Virtual keys" intro="Give each person, team, project or the whole organization its own key, with its own models, limits and budget.">
         {editable && (
           <Button onClick={() => setOpen("new")}>
             <Plus />
@@ -112,19 +122,19 @@ export function Keys() {
         )}
       </PageHeader>
       <QueryTable label="Virtual keys" query={keys} rows={keys.data} columns={columns} rowKey={(k) => k.id} empty={<Empty title="No virtual keys">Clients need one to call the gateway.</Empty>} />
-      {open && <KeyDialog current={open === "new" ? undefined : open} teams={teams.data ?? []} onClose={() => setOpen(undefined)} onCreated={setSecret} />}
+      {open && <KeyDialog current={open === "new" ? undefined : open} teams={teams.data ?? []} projects={projects.data ?? []} onClose={() => setOpen(undefined)} onCreated={setSecret} />}
       {secret && <SecretDialog title="Copy your new key" body="This is the only time the full key is shown." secret={secret} onClose={() => setSecret(undefined)} />}
       {confirmation}
     </>
   );
 }
 
-function KeyDialog({ current: k, teams, onClose, onCreated }: { current?: VirtualKey; teams: Team[]; onClose: () => void; onCreated: (key: string) => void }) {
+function KeyDialog({ current: k, teams, projects, onClose, onCreated }: { current?: VirtualKey; teams: Team[]; projects: Project[]; onClose: () => void; onCreated: (key: string) => void }) {
   const { me, can } = useSession();
   const admin = can("admin");
-  const users = useGet<User[]>("/users", { enabled: admin && !k });
-  const projects = useGet<Project[]>("/projects");
+  const users = useGet<User[]>("/users", { enabled: admin });
   const send = useSend<{ key?: string }>({ silent: true });
+  const [scope, setScope] = useState<KeyScope>(k?.scope ?? "user");
   const text = (f: FormData, name: string) => String(f.get(name) ?? "");
   const count = (f: FormData, name: string) => (f.get(name) ? Number(f.get(name)) : null);
   return (
@@ -136,8 +146,10 @@ function KeyDialog({ current: k, teams, onClose, onCreated }: { current?: Virtua
         const day = text(f, "expires_at");
         const body = {
           name: text(f, "name"),
-          team_id: text(f, "team_id") || null,
-          project_id: text(f, "project_id") || null,
+          scope,
+          owner_user_id: scope === "user" ? (admin ? text(f, "owner_user_id") || me.id : me.id) : null,
+          team_id: scope === "team" ? text(f, "team_id") || null : null,
+          project_id: scope === "project" ? text(f, "project_id") || null : null,
           allowed_models: list(text(f, "allowed_models")),
           blocked_models: list(text(f, "blocked_models")),
           allowed_mcp_tools: list(text(f, "allowed_mcp_tools")),
@@ -147,14 +159,28 @@ function KeyDialog({ current: k, teams, onClose, onCreated }: { current?: Virtua
         };
         if (k) return send.mutateAsync({ method: "PATCH", path: `/keys/${k.id}`, body, done: "Key saved" });
         const limit = count(f, "budget");
-        const r = await send.mutateAsync({ path: "/keys", body: { ...body, owner_user_id: text(f, "owner_user_id") || undefined, budget: limit === null ? undefined : { limit_usd: limit, period: text(f, "period") } } });
+        const r = await send.mutateAsync({ path: "/keys", body: { ...body, budget: limit === null ? undefined : { limit_usd: limit, period: text(f, "period") } } });
         if (r.key) onCreated(r.key);
       }}
     >
       <div className="grid gap-5 sm:grid-cols-2">
         <TextField label="Name" name="name" defaultValue={k?.name} placeholder="Support chatbot" required />
-        {admin && !k ? (
-          <SelectField key={users.data ? "ready" : "loading"} label="Owner" name="owner_user_id" defaultValue={me.id}>
+        <SelectField label="Scope" name="scope" value={scope} onChange={(e) => setScope(e.target.value as KeyScope)} disabled={!admin && scope !== "user" && scope !== "team"} hint={admin ? "Who the key belongs to and whose limits it counts against." : "Members can create keys for themselves or for a team they join."}>
+          {admin ? (
+            (Object.keys(scopeLabels) as KeyScope[]).map((s) => (
+              <option key={s} value={s}>
+                {scopeLabels[s]}
+              </option>
+            ))
+          ) : (
+            <>
+              <option value="user">User</option>
+              <option value="team">Team</option>
+            </>
+          )}
+        </SelectField>
+        {scope === "user" && (admin ? (
+          <SelectField key={users.data ? "ready" : "loading"} label="Owner" name="owner_user_id" defaultValue={k?.owner_user_id ?? me.id}>
             {(users.data ?? [me]).map((u) => (
               <option key={u.id} value={u.id}>
                 {u.email}
@@ -162,24 +188,33 @@ function KeyDialog({ current: k, teams, onClose, onCreated }: { current?: Virtua
             ))}
           </SelectField>
         ) : (
-          <TextField label="Expires" name="expires_at" type="date" defaultValue={inputDay(k?.expires_at)} />
+          <TextField label="Owner" value={me.email} disabled readOnly />
+        ))}
+        {scope === "team" && (
+          <SelectField label="Team" name="team_id" defaultValue={k?.team_id ?? ""} required>
+            <option value="" disabled>
+              Choose a team
+            </option>
+            {teams.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}
+              </option>
+            ))}
+          </SelectField>
         )}
-        <SelectField key={`team-${teams.length}`} label="Team" name="team_id" defaultValue={k?.team_id ?? ""}>
-          <option value="">No team</option>
-          {teams.map((t) => (
-            <option key={t.id} value={t.id}>
-              {t.name}
+        {scope === "project" && (
+          <SelectField label="Project" name="project_id" defaultValue={k?.project_id ?? ""} required>
+            <option value="" disabled>
+              Choose a project
             </option>
-          ))}
-        </SelectField>
-        <SelectField key={`project-${projects.data?.length}`} label="Project" name="project_id" defaultValue={k?.project_id ?? ""}>
-          <option value="">No project</option>
-          {projects.data?.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </SelectField>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </SelectField>
+        )}
+        <TextField label="Expires" name="expires_at" type="date" defaultValue={inputDay(k?.expires_at)} />
         <TextField label="Requests per minute" name="rpm_limit" type="number" min={1} defaultValue={k?.rpm_limit ?? ""} placeholder="No limit" />
         <TextField label="Tokens per minute" name="tpm_limit" type="number" min={1} defaultValue={k?.tpm_limit ?? ""} placeholder="No limit" />
         {!k && (
@@ -193,7 +228,6 @@ function KeyDialog({ current: k, teams, onClose, onCreated }: { current?: Virtua
             </SelectField>
           </>
         )}
-        {admin && !k && <TextField label="Expires" name="expires_at" type="date" />}
       </div>
       <AreaField label="Allowed models" name="allowed_models" rows={2} defaultValue={k?.allowed_models.join("\n")} placeholder="anthropic/*" hint="One per line. * matches anything. Leave empty to allow all." />
       <AreaField label="Blocked models" name="blocked_models" rows={2} defaultValue={k?.blocked_models.join("\n")} hint="Always refused, even when allowed above." />

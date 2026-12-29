@@ -5,6 +5,7 @@ import { ArrowUp, Download, Eraser, LoaderCircle, Square } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Code, CopyButton, PageHeader, Panel, State } from "@/components/data";
+import { ModelPicker } from "@/components/model-picker";
 import { FormError, SelectInput } from "@/components/form";
 import { Segmented } from "@/components/segmented";
 import { useSession } from "@/components/session";
@@ -100,7 +101,6 @@ export function Playground() {
   const [mode, setMode] = useState<Mode>("chat");
   const [models, setModels] = useState<Record<Mode, string>>({ chat: "", image: "", embedding: "", speech: "", moderation: "", systemone: "" });
   const suggestions = useModels(mode);
-  const listId = useId();
   const model = models[mode];
   useEffect(() => {
     const first = suggestions[0];
@@ -125,21 +125,12 @@ export function Playground() {
         <Segmented label="What to test" value={mode} options={modes} onChange={setMode} />
       </div>
       <div className="mb-5 grid max-w-xl gap-2">
-        <Label htmlFor={`${listId}-model`}>Model</Label>
-        <Input
-          id={`${listId}-model`}
-          list={listId}
+        <ModelPicker
           value={model}
-          onChange={(e) => setModels((m) => ({ ...m, [mode]: e.target.value }))}
+          onChange={(v) => setModels((m) => ({ ...m, [mode]: v }))}
+          options={suggestions}
           placeholder={mode === "moderation" ? "openai/omni-moderation-latest" : "provider/model or a combo"}
-          spellCheck={false}
-          className="font-mono text-xs md:text-xs"
         />
-        <datalist id={listId}>
-          {suggestions.map((s) => (
-            <option key={s} value={s} />
-          ))}
-        </datalist>
         <p className="text-xs text-muted-foreground">
           {suggestions.length ? `${suggestions.length} connected ${suggestions.length === 1 ? "model fits" : "models fit"} this test. Any other id is sent as typed.` : "No connected model of this kind yet. You can still type an id."}
         </p>

@@ -73,6 +73,7 @@ export function Overview() {
     <>
       <PageHeader title="Overview">
         <Segmented label="Time range" value={range} options={ranges} onChange={(v) => router.replace(`${path}?range=${v}`, { scroll: false })} />
+        <AllTime total={summary.data?.all_time} />
       </PageHeader>
       {error ? (
         <Panel>
@@ -84,6 +85,7 @@ export function Overview() {
         <>
           {total.requests === 0 && <FirstSteps />}
           <Lanes unit={series.data.unit} buckets={buckets} lanes={lanes} />
+          <Highlight summary={summary.data} />
         </>
       )}
       <div className="mt-6 grid items-start gap-6 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
@@ -94,6 +96,95 @@ export function Overview() {
         <Latest />
       </div>
     </>
+  );
+}
+
+function AllTime({ total }: { total: Group | undefined }) {
+  const items = [
+    { label: "Input tokens", value: total ? num(total.input_tokens) : undefined },
+    { label: "Output tokens", value: total ? num(total.output_tokens) : undefined },
+    { label: "Spend", value: total ? cost(total.cost_micros) : undefined },
+  ];
+  return (
+    <div className="flex min-h-9 flex-wrap items-center gap-x-5 gap-y-1 rounded-lg border bg-card px-3.5 py-1.5">
+      <span className="text-xs text-muted-foreground">All time</span>
+      <dl className="flex flex-wrap items-center gap-x-5 gap-y-1">
+        {items.map((i) => (
+          <div key={i.label} className="flex items-baseline gap-1.5 whitespace-nowrap">
+            <dt className="text-xs text-muted-foreground">{i.label}</dt>
+            <dd className="text-sm font-medium">{i.value ?? <Skeleton className="inline-block h-4 w-12 align-middle" />}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
+const glob = (p: string, s: string) => new RegExp(`^${p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`).test(s);
+
+function budgetsFor(budgets: Budget[], model: string) {
+  const modelName = model.split("/").slice(1).join("/") || model;
+  return budgets
+    .filter((b) => b.limit_micros > 0)
+    .map((b) => ({ b, pattern: b.scope_type === "model" ? b.scope_id : b.model_pattern }))
+    .filter(({ pattern }) => !pattern || pattern === "*" || glob(pattern, model) || glob(pattern, modelName))
+    .map((x) => x.b)
+    .sort((a, b) => Number(b.scope_type === "model" || !!b.model_pattern) - Number(a.scope_type === "model" || !!a.model_pattern));
+}
+
+function Highlight({ summary }: { summary: Summary | undefined }) {
+  const budgets = useGet<Budget[]>("/budgets");
+  const top = summary?.top_models?.[0];
+  const all = summary?.all_time;
+  const totalTokens = all ? all.input_tokens + all.output_tokens : 0;
+  const matching = top?.name ? budgetsFor(budgets.data ?? [], top.name) : [];
+  const budget = matching[0];
+  const budgetTone: "warn" | "bad" | undefined = budget && (budget.spent_micros >= budget.limit_micros ? "bad" : budget.spent_micros * 100 >= budget.limit_micros * budget.soft_limit_pct ? "warn" : undefined);
+  const cells: { label: string; value: string; note?: string; tone?: "warn" | "bad" }[] = top
+    ? [
+        { label: "Tokens", value: num(top.input_tokens + top.output_tokens), note: totalTokens ? `${pct(top.input_tokens + top.output_tokens, totalTokens)} of all tokens` : undefined },
+        { label: "Input tokens", value: num(top.input_tokens) },
+        { label: "Output tokens", value: num(top.output_tokens) },
+        { label: "Spend", value: cost(top.cost_micros), note: `${num(top.requests)} requests` },
+        ...(budget
+          ? [
+              {
+                label: "Budget",
+                value: `${cost(budget.spent_micros)} of ${cost(budget.limit_micros)}`,
+                note: `${budget.period} · ${pct(budget.spent_micros, budget.limit_micros)} used${matching.length > 1 ? ` · +${matching.length - 1} more` : ""}`,
+                tone: budgetTone,
+              },
+            ]
+          : []),
+      ]
+    : [];
+  return (
+    <Panel
+      title="Most used model"
+      className="mt-6"
+      action={<span className="text-xs whitespace-nowrap text-muted-foreground">All time, by tokens</span>}
+    >
+      {!summary ? (
+        <Loading rows={2} />
+      ) : top ? (
+        <div className="grid gap-4 px-4 pt-1 pb-4">
+          <p className="font-mono text-sm break-all">{top.name ?? "Not set"}</p>
+          <dl className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-4">
+            {cells.map((c) => (
+              <div key={c.label} className="min-w-0">
+                <dt className="text-xs text-muted-foreground">{c.label}</dt>
+                <dd className="text-xl font-medium">
+                  {c.tone ? <State tone={c.tone}>{c.value}</State> : c.value}
+                </dd>
+                {c.note && <p className="text-xs break-words text-muted-foreground">{c.note}</p>}
+              </div>
+            ))}
+          </dl>
+        </div>
+      ) : (
+        <Empty title="No model used yet">Usage appears here after the first request.</Empty>
+      )}
+    </Panel>
   );
 }
 

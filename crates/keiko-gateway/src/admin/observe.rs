@@ -156,27 +156,54 @@ struct Group {
     p95_latency_ms: f64,
 }
 
-fn group_sql(col: &str) -> String {
-    format!(
-        "SELECT {col} AS name, count(*)::bigint AS requests, count(*) FILTER (WHERE status_code >= 400)::bigint AS errors,
+const GROUP_COLS: &str = "count(*)::bigint AS requests, count(*) FILTER (WHERE status_code >= 400)::bigint AS errors,
                 COALESCE(sum(input_tokens),0)::bigint AS input_tokens, COALESCE(sum(output_tokens),0)::bigint AS output_tokens,
                 COALESCE(sum(cache_read_tokens),0)::bigint AS cache_read_tokens, COALESCE(sum(cache_write_tokens),0)::bigint AS cache_write_tokens,
                 COALESCE(sum(cost_micros),0)::bigint AS cost_micros, COALESCE(avg(latency_ms),0)::float8 AS avg_latency_ms,
-                COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0)::float8 AS p95_latency_ms
+                COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms),0)::float8 AS p95_latency_ms";
+const LOG_FILTER: &str = "(l.org_id = $1 OR l.org_id IS NULL) AND ($2 = 0 OR l.created_at > now() - make_interval(hours => $2)) AND ($3 = false OR l.user_id = $4)";
+
+fn group_sql(col: &str, extra: &str) -> String {
+    format!(
+        "SELECT {col} AS name, {GROUP_COLS}
          FROM request_logs l LEFT JOIN virtual_keys k ON k.id = l.key_id LEFT JOIN teams t ON t.id = l.team_id
-         WHERE (l.org_id = $1 OR l.org_id IS NULL) AND l.created_at > now() - make_interval(hours => $2) AND ($3 = false OR l.user_id = $4)
-         GROUP BY 1 ORDER BY cost_micros DESC, requests DESC LIMIT 50"
+         WHERE {LOG_FILTER}
+         GROUP BY 1 {extra} LIMIT 50"
     )
 }
 
+/// One row of totals that zeros itself when there are no requests, so the dashboard never waits.
+fn totals_sql() -> String {
+    format!("SELECT 'all' AS name, {GROUP_COLS} FROM request_logs l WHERE {LOG_FILTER}")
+}
+
+/// `hours = 0` means all time. Kept as `i32` because `make_interval(hours => …)` takes `integer`.
+fn range_hours(q: &RangeQ) -> i32 {
+    match q.hours {
+        Some(0) => 0,
+        Some(h) => h.clamp(1, 24 * 90) as i32,
+        None => 24,
+    }
+}
+
 pub async fn summary(State(s): State<AppState>, a: Admin, Query(q): Query<RangeQ>) -> Result<Json<Value>, ApiError> {
-    let hours = q.hours.unwrap_or(24).clamp(1, 24 * 90) as i32;
+    let hours = range_hours(&q);
     let own = a.role < Role::Admin;
     let mut out = serde_json::Map::new();
     for (label, col) in [("total", "'total'"), ("by_model", "COALESCE(l.provider || '/' || l.model, l.requested_model)"), ("by_key", "k.name"), ("by_team", "t.name"), ("by_provider", "l.provider"), ("by_endpoint", "l.endpoint")] {
-        let rows = sqlx::query_as::<_, Group>(&group_sql(col)).bind(a.org_id).bind(hours).bind(own).bind(a.user_id).fetch_all(&s.db).await?;
+        let rows = sqlx::query_as::<_, Group>(&group_sql(col, "ORDER BY cost_micros DESC, requests DESC")).bind(a.org_id).bind(hours).bind(own).bind(a.user_id).fetch_all(&s.db).await?;
         out.insert(label.into(), json!(rows));
     }
+    let all_time = sqlx::query_as::<_, Group>(&totals_sql()).bind(a.org_id).bind(0).bind(own).bind(a.user_id).fetch_one(&s.db).await?;
+    out.insert("all_time".into(), json!(all_time));
+    let top_models = sqlx::query_as::<_, Group>(&group_sql("COALESCE(l.provider || '/' || l.model, l.requested_model)", "ORDER BY COALESCE(sum(input_tokens),0) + COALESCE(sum(output_tokens),0) DESC, count(*) DESC"))
+        .bind(a.org_id)
+        .bind(0)
+        .bind(own)
+        .bind(a.user_id)
+        .fetch_all(&s.db)
+        .await?;
+    out.insert("top_models".into(), json!(top_models));
     Ok(Json(Value::Object(out)))
 }
 
@@ -193,13 +220,13 @@ struct Bucket {
 }
 
 pub async fn timeseries(State(s): State<AppState>, a: Admin, Query(q): Query<RangeQ>) -> Result<Json<Value>, ApiError> {
-    let hours = q.hours.unwrap_or(24).clamp(1, 24 * 90) as i32;
-    let unit = if hours <= 168 { "hour" } else { "day" };
+    let hours = range_hours(&q);
+    let unit = if hours > 0 && hours <= 168 { "hour" } else { "day" };
     let sql = format!(
         "SELECT date_trunc('{unit}', created_at) AS bucket, count(*)::bigint AS requests, count(*) FILTER (WHERE status_code >= 400)::bigint AS errors,
                 COALESCE(sum(input_tokens),0)::bigint AS input_tokens, COALESCE(sum(output_tokens),0)::bigint AS output_tokens, COALESCE(sum(cache_read_tokens),0)::bigint AS cache_read_tokens,
                 COALESCE(sum(cost_micros),0)::bigint AS cost_micros, COALESCE(avg(latency_ms),0)::float8 AS avg_latency_ms
-         FROM request_logs WHERE (org_id = $1 OR org_id IS NULL) AND created_at > now() - make_interval(hours => $2) AND ($3 = false OR user_id = $4) GROUP BY 1 ORDER BY 1"
+         FROM request_logs WHERE (org_id = $1 OR org_id IS NULL) AND ($2 = 0 OR created_at > now() - make_interval(hours => $2)) AND ($3 = false OR user_id = $4) GROUP BY 1 ORDER BY 1"
     );
     let rows = sqlx::query_as::<_, Bucket>(&sql).bind(a.org_id).bind(hours).bind(a.role < Role::Admin).bind(a.user_id).fetch_all(&s.db).await?;
     Ok(Json(json!({"unit": unit, "points": rows})))

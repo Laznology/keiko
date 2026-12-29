@@ -62,7 +62,10 @@ export type Group = {
   p95_latency_ms: number;
 };
 
-export type Summary = Record<"total" | "by_model" | "by_key" | "by_team" | "by_provider" | "by_endpoint", Group[]>;
+export type Summary = Record<"total" | "by_model" | "by_key" | "by_team" | "by_provider" | "by_endpoint", Group[]> & {
+  all_time: Group;
+  top_models: Group[];
+};
 
 export type Bucket = {
   bucket: string;
@@ -232,10 +235,13 @@ export type Combo = {
   config: { weights?: Record<string, number>; router_model?: string; judge_model?: string };
 };
 
+export type KeyScope = "user" | "team" | "project" | "organization";
+
 export type VirtualKey = {
   id: string;
   name: string;
   key_prefix: string;
+  scope: KeyScope;
   owner_user_id: string | null;
   owner_email: string | null;
   team_id: string | null;

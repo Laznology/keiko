@@ -546,6 +546,47 @@ async fn user_management_rbac() {
 }
 
 #[tokio::test]
+async fn virtual_key_scopes_and_all_time_summary() {
+    let e = setup().await;
+    let (uid, tok) = e.user("ling@test.local", "member").await;
+    let team = e.admin_post("/teams", json!({"name": "Platform"})).await["id"].as_str().unwrap().to_string();
+    e.admin_post(&format!("/teams/{team}/members"), json!({"user_id": uid})).await;
+    let project = e.admin_post("/projects", json!({"name": "Gateway", "team_id": team})).await["id"].as_str().unwrap().to_string();
+
+    let own = e.admin_post("/keys", json!({"name": "org key", "scope": "organization"})).await;
+    let own_key = own["key"].as_str().unwrap().to_string();
+    e.admin_post("/keys", json!({"name": "team key", "scope": "team", "team_id": team})).await;
+    let project_body = e.admin_post("/keys", json!({"name": "project key", "scope": "project", "project_id": project})).await;
+    assert_eq!(project_body["key_prefix"].as_str().unwrap().is_empty(), false);
+
+    let team_key = e.http.post(format!("{}/admin/api/keys", e.gw)).bearer_auth(&tok).json(&json!({"name": "my team key", "scope": "team", "team_id": team})).send().await.unwrap();
+    assert_eq!(team_key.status(), 200, "anggota bisa membuat key untuk timnya");
+    let project_denied = e.http.post(format!("{}/admin/api/keys", e.gw)).bearer_auth(&tok).json(&json!({"name": "x", "scope": "project", "project_id": project})).send().await.unwrap();
+    assert_eq!(project_denied.status(), 403, "member tidak boleh membuat key proyek");
+    let other = e.http.post(format!("{}/admin/api/keys", e.gw)).bearer_auth(&tok).json(&json!({"name": "x", "scope": "user", "owner_user_id": uuid::Uuid::new_v4()})).send().await.unwrap();
+    assert_eq!(other.status(), 403, "member tidak boleh membuat key milik orang lain");
+
+    let keys = e.admin_get("/keys").await;
+    let find = |name: &str| keys.as_array().unwrap().iter().find(|k| k["name"] == name).unwrap().clone();
+    assert_eq!(find("org key")["owner_user_id"], Value::Null);
+    assert_eq!(find("team key")["team_id"], json!(team));
+    assert_eq!(find("project key")["project_id"], json!(project));
+
+    e.node("mock", "openai").await;
+    e.conn("mock", "ok", 1).await;
+    assert_eq!(e.chat(&own_key, "mock/gpt-test", false).await.status(), 200);
+    e.logs().await;
+    let sum = e.admin_get("/analytics/summary?hours=1").await;
+    assert_eq!(sum["all_time"]["requests"], 1);
+    assert_eq!(sum["top_models"][0]["name"], "mock/gpt-test");
+    assert_eq!(sum["top_models"][0]["input_tokens"], 50);
+    let none = e.admin_get("/analytics/summary?hours=0").await;
+    assert_eq!(none["total"][0]["requests"], 1);
+    let series = e.admin_get("/analytics/timeseries?hours=0").await;
+    assert_eq!(series["unit"], "day");
+}
+
+#[tokio::test]
 async fn login_lockout_unlock_and_audit() {
     let e = setup().await;
     let (id, _) = e.user("budi@test.local", "member").await;
