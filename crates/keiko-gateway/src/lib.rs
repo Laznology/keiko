@@ -21,6 +21,7 @@ pub mod routes_v1;
 pub mod state;
 pub mod systemone;
 pub mod telemetry;
+pub mod zed;
 
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::IntoResponse;

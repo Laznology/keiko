@@ -71,6 +71,9 @@ pub struct Success {
     pub cand: Candidate,
     pub conn_id: Option<Uuid>,
     pub upstream_format: Format,
+    /// Format event di dalam stream NDJSON untuk upstream yang memakai amplop Zed;
+    /// `None` berarti stream SSE/JSON biasa dalam format `upstream_format`.
+    pub event_format: Option<Format>,
     pub resp: reqwest::Response,
     pub sent_at: Instant,
     /// Reasoning level sent upstream, after fitting it to the model.
@@ -314,12 +317,34 @@ pub async fn attempt_all(
             continue;
         }
         'conns: for conn in conns {
-            let conn = match conn {
+            let mut conn = match conn {
                 Some(c) => Some(state.ensure_fresh(&c).await),
                 None => None,
             };
+            if pdef.id == crate::zed::PROVIDER {
+                if let Some(c) = conn.as_mut() {
+                    match crate::zed::llm_token(state, c, false).await {
+                        Ok(token) => c.llm_token = Some(token),
+                        Err(e) => {
+                            attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), connection_id: Some(c.id), status: 502, error: Some(e.clone()), ..Default::default() });
+                            last = Failure { status: 502, message: e };
+                            continue 'conns;
+                        }
+                    }
+                }
+            }
             let built = if systemone {
                 crate::systemone::url(&pdef.id, conn.as_ref(), &cand.model).map(|url| executor::Target { url, headers: executor::headers_for(&pdef, conn.as_ref(), &Format::Openai, false), body: crate::systemone::body(&body_up, &cand.model) })
+            } else if pdef.id == crate::zed::PROVIDER {
+                let openai_body = match translate::request_to_openai(client_fmt, body_up.clone()) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), status: 501, error: Some(e.to_string()), ..Default::default() });
+                        last = Failure { status: 501, message: e.to_string() };
+                        break 'conns;
+                    }
+                };
+                executor::build(&pdef, conn.as_ref(), &cand.model, openai_body, true, &executor::ClientHints::default())
             } else {
                 {
                     let beta = ctx.headers_json.get("anthropic-beta").and_then(|v| v.as_str()).unwrap_or("");
@@ -363,7 +388,8 @@ pub async fn attempt_all(
                         state.clear_cooldown(&c.id);
                     }
                     attempts.push(Attempt { provider: cand.provider.clone(), model: cand.model.clone(), connection_id: conn.as_ref().map(|c| c.id), status: resp.status().as_u16(), latency_ms: sent.elapsed().as_millis() as u64, ..Default::default() });
-                    return Ok(Success { cand: cand.clone(), conn_id: conn.as_ref().map(|c| c.id), upstream_format: up_fmt.clone(), resp, sent_at: sent, reasoning: reasoning_sent.clone() });
+                    let event_format = if pdef.id == crate::zed::PROVIDER { conn.as_ref().map(|c| crate::zed::wire_for(c, &cand.model).format()) } else { None };
+                    return Ok(Success { cand: cand.clone(), conn_id: conn.as_ref().map(|c| c.id), upstream_format: up_fmt.clone(), event_format, resp, sent_at: sent, reasoning: reasoning_sent.clone() });
                 }
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -593,14 +619,25 @@ async fn nonstream_response(state: AppState, ctx: ReqCtx, log: LogRecord, budget
     };
     let upstream_ms = s.sent_at.elapsed().as_millis() as i64;
     let raw = String::from_utf8_lossy(&bytes).to_string();
-    let v = match executor::parse_body(&bytes) {
+    let zed_envelope = s.event_format.clone();
+    let parsed = match &zed_envelope {
+        Some(ev_fmt) => crate::zed::collect(ev_fmt, &s.cand.model, &bytes),
+        None => executor::parse_body(&bytes),
+    };
+    let v = match parsed {
         Ok(v) => v,
         Err(msg) => {
             finalize(&state, &ctx, log, &budgets, Some(&s.cand), Usage::default(), extra_cost, 502, Some(raw), Some(msg.clone()), None, Some(upstream_ms)).await;
             return error_response(&ctx, 502, &msg);
         }
     };
-    let up_eff = if s.upstream_format == Format::Ollama { Format::Openai } else { s.upstream_format.clone() };
+    let up_eff = if zed_envelope.is_some() {
+        Format::Openai
+    } else if s.upstream_format == Format::Ollama {
+        Format::Openai
+    } else {
+        s.upstream_format.clone()
+    };
     let usage = translate::usage_from_response(&up_eff, &v);
     let out = translate::translate_response(&up_eff, &ctx.client_format, v);
     finalize(&state, &ctx, log, &budgets, Some(&s.cand), usage, extra_cost, 200, Some(raw), None, Some(upstream_ms), Some(upstream_ms)).await;
@@ -631,6 +668,7 @@ async fn stream_response(state: AppState, ctx: ReqCtx, log: LogRecord, budgets: 
     let client_fmt = ctx.client_format.clone();
     let up_eff = if s.upstream_format == Format::Ollama { Format::Openai } else { s.upstream_format.clone() };
     let passthrough = up_eff == client_fmt;
+    let zed_envelope = s.event_format.clone();
     let cand = s.cand.clone();
     let max_capture = state.rt().settings.log_max_body_bytes;
     let ctx2 = ctx.clone();
@@ -639,6 +677,7 @@ async fn stream_response(state: AppState, ctx: ReqCtx, log: LogRecord, budgets: 
         let mut up = s.resp.bytes_stream();
         let mut parser = SseParser::default();
         let mut decoder = StreamDecoder::new(&up_eff, &cand.model);
+        let mut zed_stream = zed_envelope.as_ref().map(|f| crate::zed::Stream::new(f, &cand.model));
         let mut encoder = StreamEncoder::new(&client_fmt, &cand.model);
         let mut captured: Vec<u8> = Vec::new();
         let mut truncated = false;
@@ -658,15 +697,20 @@ async fn stream_response(state: AppState, ctx: ReqCtx, log: LogRecord, budgets: 
                     } else {
                         truncated = true;
                     }
-                    let events = parser.feed(&b);
-                    let out: Bytes = if passthrough {
-                        for ev in &events {
+                    let out: Bytes = if let Some(z) = zed_stream.as_mut() {
+                        let mut out = Vec::new();
+                        for c in z.feed(&b) {
+                            out.extend(encoder.on_chunk(&c));
+                        }
+                        Bytes::from(out)
+                    } else if passthrough {
+                        for ev in &parser.feed(&b) {
                             decoder.on_event(ev);
                         }
                         b
                     } else {
                         let mut out = Vec::new();
-                        for ev in &events {
+                        for ev in &parser.feed(&b) {
                             for c in decoder.on_event(ev) {
                                 out.extend(encoder.on_chunk(&c));
                             }
@@ -686,22 +730,35 @@ async fn stream_response(state: AppState, ctx: ReqCtx, log: LogRecord, budgets: 
         }
         if !client_gone {
             let mut tail = Vec::new();
-            for ev in parser.finish() {
-                for c in decoder.on_event(&ev) {
-                    if !passthrough {
-                        tail.extend(encoder.on_chunk(&c));
+            if let Some(z) = zed_stream.as_mut() {
+                for c in z.finish() {
+                    tail.extend(encoder.on_chunk(&c));
+                }
+                if let Some(e) = z.error() {
+                    error.get_or_insert_with(|| e.to_string());
+                }
+                tail.extend(encoder.finish(&z.usage()));
+            } else {
+                for ev in parser.finish() {
+                    for c in decoder.on_event(&ev) {
+                        if !passthrough {
+                            tail.extend(encoder.on_chunk(&c));
+                        }
                     }
                 }
-            }
-            if !passthrough {
-                tail.extend(encoder.finish(&decoder.usage()));
+                if !passthrough {
+                    tail.extend(encoder.finish(&decoder.usage()));
+                }
             }
             if !tail.is_empty() {
                 let _ = tx.send(Ok(Bytes::from(tail))).await;
             }
         }
         drop(tx);
-        let usage = decoder.usage();
+        let usage = match zed_stream.as_ref() {
+            Some(z) => z.usage(),
+            None => decoder.usage(),
+        };
         let status = if client_gone { 499 } else if error.is_some() { 502 } else { 200 };
         let mut log = log;
         if truncated {

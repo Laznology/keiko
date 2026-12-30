@@ -34,6 +34,7 @@ dashmap = "6"
 argon2 = "0.5"
 jsonwebtoken = "9"
 sha2 = "0.10"
+rsa = { version = "0.9", features = ["sha2"] }
 hex = "0.4"
 rand = "0.8"
 base64 = "0.22"

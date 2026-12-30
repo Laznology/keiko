@@ -116,6 +116,13 @@ pub struct Connection {
     pub extra_headers: HashMap<String, String>,
     pub proxy_url: Option<String>,
     pub priority: i32,
+    /// Data khusus provider yang dibaca saat request, misalnya katalog model live dan
+    /// identitas akun Zed.
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    /// LLM token Zed yang di-mint saat runtime (berumur 50 menit; tidak disimpan di DB).
+    #[serde(skip)]
+    pub llm_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +213,7 @@ struct ConnRow {
     extra_headers: serde_json::Value,
     proxy_url: Option<String>,
     priority: i32,
+    metadata: serde_json::Value,
 }
 
 #[derive(sqlx::FromRow)]
@@ -301,7 +309,7 @@ pub async fn load_runtime(db: &PgPool, crypto: &Crypto) -> anyhow::Result<Runtim
     let disabled: Vec<(String, String)> = sqlx::query_as("SELECT provider_id, model_id FROM disabled_models").fetch_all(db).await?;
     let provider_state: Vec<(String, bool)> = sqlx::query_as("SELECT provider_id, enabled FROM provider_state").fetch_all(db).await?;
     let conns: Vec<ConnRow> = sqlx::query_as(
-        "SELECT id, provider_id, name, auth_type, secret_enc, refresh_token_enc, token_expires_at, oauth_token_url, oauth_client_id, base_url_override, extra_headers, proxy_url, priority FROM provider_connections WHERE is_active ORDER BY priority ASC, created_at ASC",
+        "SELECT id, provider_id, name, auth_type, secret_enc, refresh_token_enc, token_expires_at, oauth_token_url, oauth_client_id, base_url_override, extra_headers, proxy_url, priority, metadata FROM provider_connections WHERE is_active ORDER BY priority ASC, created_at ASC",
     )
     .fetch_all(db)
     .await?;
@@ -322,6 +330,8 @@ pub async fn load_runtime(db: &PgPool, crypto: &Crypto) -> anyhow::Result<Runtim
             extra_headers: json_map(&c.extra_headers),
             proxy_url: c.proxy_url,
             priority: c.priority,
+            metadata: c.metadata,
+            llm_token: None,
         });
     }
     let provider_overrides: HashMap<String, bool> = provider_state.into_iter().map(|(p, on)| (catalog.get(&p).map(|d| d.id.clone()).unwrap_or(p), on)).collect();

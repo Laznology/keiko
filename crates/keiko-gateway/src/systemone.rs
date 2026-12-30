@@ -75,7 +75,7 @@ mod tests {
     use super::*;
 
     fn conn(base: Option<&str>) -> Connection {
-        Connection { id: uuid::Uuid::nil(), provider_id: "x".into(), name: "x".into(), auth_type: "apikey".into(), secret: None, refresh_token: None, token_expires_at: None, oauth_token_url: None, oauth_client_id: None, base_url_override: base.map(str::to_string), extra_headers: Default::default(), proxy_url: None, priority: 1 }
+        Connection { id: uuid::Uuid::nil(), provider_id: "x".into(), name: "x".into(), auth_type: "apikey".into(), secret: None, refresh_token: None, token_expires_at: None, oauth_token_url: None, oauth_client_id: None, base_url_override: base.map(str::to_string), extra_headers: Default::default(), proxy_url: None, priority: 1, metadata: serde_json::json!({}), llm_token: None }
     }
 
     #[test]

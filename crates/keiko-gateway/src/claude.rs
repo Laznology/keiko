@@ -616,6 +616,8 @@ mod tests {
             extra_headers: HashMap::new(),
             proxy_url: None,
             priority: 1,
+            metadata: serde_json::json!({}),
+            llm_token: None,
         }
     }
 

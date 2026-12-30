@@ -16,6 +16,7 @@ use crate::claude;
 use crate::codex;
 use crate::executor;
 use crate::state::{AppState, Settings};
+use crate::zed;
 
 async fn reload_rt(s: &AppState) -> Result<(), ApiError> {
     s.reload().await.map_err(ApiError::from)
@@ -130,11 +131,12 @@ pub struct ConnRow {
     pub priority: i32,
     pub is_active: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    pub metadata: Value,
 }
 
 pub async fn list_connections(State(s): State<AppState>, a: Admin) -> Result<Json<Value>, ApiError> {
     a.require(Role::Viewer)?;
-    let rows = sqlx::query_as::<_, ConnRow>("SELECT id, provider_id, name, auth_type, secret_enc IS NOT NULL AS has_secret, token_expires_at, oauth_token_url, base_url_override, extra_headers, proxy_url, priority, is_active, created_at FROM provider_connections ORDER BY provider_id, priority").fetch_all(&s.db).await?;
+    let rows = sqlx::query_as::<_, ConnRow>("SELECT id, provider_id, name, auth_type, secret_enc IS NOT NULL AS has_secret, token_expires_at, oauth_token_url, base_url_override, extra_headers, proxy_url, priority, is_active, created_at, metadata FROM provider_connections ORDER BY provider_id, priority").fetch_all(&s.db).await?;
     let now = Instant::now();
     let list: Vec<Value> = rows
         .into_iter()
@@ -333,6 +335,92 @@ pub async fn finish_claude(State(s): State<AppState>, a: Admin, Json(r): Json<Fi
 }
 
 #[derive(Deserialize)]
+pub struct ZedStart {
+    /// Port callback lokal yang diminta Zed; default 58443.
+    pub port: Option<u16>,
+}
+
+/// Mulai login akun Zed. Browser pengguna akan dialihkan ke `http://127.0.0.1:<port>/`
+/// dengan access token terenkripsi RSA; pengguna menempel alamat itu di dashboard.
+pub async fn start_zed(State(s): State<AppState>, a: Admin, body: Option<Json<ZedStart>>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let port = body.and_then(|b| b.0.port);
+    let user = a.user_id;
+    let st = s.clone();
+    let (url, flow) = tokio::task::spawn_blocking(move || zed::start(&st, user, port)).await.map_err(|e| ApiError::bad(e.to_string()))??;
+    Ok(Json(json!({"url": url, "flow": flow})))
+}
+
+#[derive(Deserialize)]
+pub struct FinishZed {
+    pub flow: String,
+    /// Alamat callback yang ditempel pengguna (atau JSON-nya).
+    pub callback: String,
+    #[serde(default)]
+    pub name: String,
+    /// Login ulang untuk koneksi yang sudah ada.
+    pub connection_id: Option<Uuid>,
+}
+
+pub async fn finish_zed(State(s): State<AppState>, a: Admin, Json(r): Json<FinishZed>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    if let Some(id) = r.connection_id {
+        let found: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM provider_connections WHERE id = $1 AND provider_id = $2").bind(id).bind(zed::PROVIDER).fetch_optional(&s.db).await?;
+        found.ok_or_else(ApiError::not_found)?;
+    }
+    let t = zed::finish(&s, a.user_id, &r.flow, &r.callback).await?;
+    let secret = s.crypto.encrypt(&t.access);
+    let name = [r.name.trim(), t.email.as_deref().unwrap_or(""), t.name.as_deref().unwrap_or("")].into_iter().find(|n| !n.is_empty()).unwrap_or("Zed").to_string();
+    let metadata = zed::metadata_json(&t);
+    let id = r.connection_id.unwrap_or_else(Uuid::new_v4);
+    if r.connection_id.is_some() {
+        sqlx::query("UPDATE provider_connections SET auth_type = 'oauth', secret_enc = $2, refresh_token_enc = NULL, token_expires_at = NULL, oauth_token_url = NULL, oauth_client_id = NULL, metadata = metadata || $3::jsonb WHERE id = $1")
+            .bind(id)
+            .bind(secret)
+            .bind(metadata)
+            .execute(&s.db)
+            .await?;
+        s.clear_cooldown(&id);
+        crate::quota::forget(&id);
+    } else {
+        sqlx::query("INSERT INTO provider_connections (id, provider_id, name, auth_type, secret_enc, metadata, priority) VALUES ($1,$2,$3,'oauth',$4,$5,$6)")
+            .bind(id)
+            .bind(zed::PROVIDER)
+            .bind(&name)
+            .bind(secret)
+            .bind(metadata)
+            .bind(100)
+            .execute(&s.db)
+            .await?;
+    }
+    if let Some(c) = s.rt().connections.get(zed::PROVIDER).and_then(|list| list.iter().find(|c| c.id == id)).cloned() {
+        zed::forget(&c);
+    }
+    reload_rt(&s).await?;
+    if let Some(c) = s.rt().connections.get(zed::PROVIDER).and_then(|list| list.iter().find(|c| c.id == id)).cloned() {
+        if let Err(e) = zed::sync_models(&s, &c).await {
+            tracing::warn!(connection = %id, error = %e, "gagal mengambil daftar model Zed saat login");
+        }
+    }
+    let action = if r.connection_id.is_some() { "connection.update" } else { "connection.create" };
+    super::audit(&s, &a, action, &id.to_string(), json!({"provider": zed::PROVIDER, "name": name, "method": "zed"})).await;
+    Ok(Json(json!({"id": id, "name": name})))
+}
+
+/// Ambil ulang daftar model Zed untuk satu koneksi.
+pub async fn refresh_zed_models(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid>) -> Result<Json<Value>, ApiError> {
+    a.require(Role::Admin)?;
+    let conn = s.rt().connections.get(zed::PROVIDER).and_then(|list| list.iter().find(|c| c.id == id)).cloned().ok_or_else(ApiError::not_found)?;
+    match zed::sync_models(&s, &conn).await {
+        Ok(n) => {
+            super::audit(&s, &a, "connection.zed_models", &id.to_string(), json!({"models": n})).await;
+            Ok(Json(json!({"ok": true, "models": n})))
+        }
+        Err(e) => Err(ApiError::new(axum::http::StatusCode::BAD_GATEWAY, e)),
+    }
+}
+
+#[derive(Deserialize)]
 pub struct UpdateConn {
     pub name: Option<String>,
     pub api_key: Option<String>,
@@ -341,11 +429,13 @@ pub struct UpdateConn {
     pub proxy_url: Option<String>,
     pub priority: Option<i32>,
     pub is_active: Option<bool>,
+    /// Gabungan metadata provider (mis. katalog model Zed).
+    pub metadata: Option<Value>,
 }
 
 pub async fn update_connection(State(s): State<AppState>, a: Admin, Path(id): Path<Uuid>, Json(r): Json<UpdateConn>) -> Result<Json<Value>, ApiError> {
     a.require(Role::Admin)?;
-    sqlx::query("UPDATE provider_connections SET name = COALESCE($2, name), secret_enc = COALESCE($3, secret_enc), base_url_override = COALESCE($4, base_url_override), extra_headers = COALESCE($5, extra_headers), proxy_url = COALESCE($6, proxy_url), priority = COALESCE($7, priority), is_active = COALESCE($8, is_active) WHERE id = $1")
+    sqlx::query("UPDATE provider_connections SET name = COALESCE($2, name), secret_enc = COALESCE($3, secret_enc), base_url_override = COALESCE($4, base_url_override), extra_headers = COALESCE($5, extra_headers), proxy_url = COALESCE($6, proxy_url), priority = COALESCE($7, priority), is_active = COALESCE($8, is_active), metadata = metadata || COALESCE($9, '{}'::jsonb) WHERE id = $1")
         .bind(id)
         .bind(&r.name)
         .bind(r.api_key.as_deref().filter(|k| !k.is_empty()).map(|k| s.crypto.encrypt(k)))
@@ -354,6 +444,7 @@ pub async fn update_connection(State(s): State<AppState>, a: Admin, Path(id): Pa
         .bind(&r.proxy_url)
         .bind(r.priority)
         .bind(r.is_active)
+        .bind(&r.metadata)
         .execute(&s.db)
         .await?;
     s.clear_cooldown(&id);
@@ -385,8 +476,13 @@ pub async fn test_connection(State(s): State<AppState>, a: Admin, Path(id): Path
     let model = body.and_then(|b| b.0.model).or_else(|| p.models.iter().find(|m| m.kind == "llm").map(|m| m.id.clone())).ok_or_else(|| ApiError::bad("isi field model untuk uji"))?;
     let fmt = p.wire_format();
     let oa = json!({"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "Reply with: ok"}]});
-    let body_up = keiko_core::translate::translate_request(&keiko_core::Format::Openai, &fmt, oa).map_err(|e| ApiError::bad(e.to_string()))?;
-    let conn = s.ensure_fresh(&conn).await;
+    let mut conn = s.ensure_fresh(&conn).await;
+    let body_up = if p.id == zed::PROVIDER {
+        conn.llm_token = Some(zed::llm_token(&s, &conn, false).await.map_err(ApiError::bad)?);
+        oa.clone()
+    } else {
+        keiko_core::translate::translate_request(&keiko_core::Format::Openai, &fmt, oa).map_err(|e| ApiError::bad(e.to_string()))?
+    };
     let t = executor::build(&p, Some(&conn), &model, body_up, false, &executor::ClientHints::default()).map_err(ApiError::bad)?;
     let start = Instant::now();
     let r = s.client_for(conn.proxy_url.as_deref()).post(&t.url).headers(t.headers).json(&t.body).send().await;
@@ -395,7 +491,15 @@ pub async fn test_connection(State(s): State<AppState>, a: Admin, Path(id): Path
         Ok(resp) => {
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
-            let failed = if (200..300).contains(&status) { executor::parse_body(text.as_bytes()).err() } else { Some(text.clone()) };
+            let failed = if (200..300).contains(&status) {
+                if p.id == zed::PROVIDER {
+                    zed::collect(&zed::wire_for(&conn, &model).format(), &model, text.as_bytes()).err()
+                } else {
+                    executor::parse_body(text.as_bytes()).err()
+                }
+            } else {
+                Some(text.clone())
+            };
             json!({"ok": failed.is_none(), "status": status, "latency_ms": ms, "model": model, "body": failed.unwrap_or(text).chars().take(600).collect::<String>()})
         }
         Err(e) => json!({"ok": false, "status": 0, "latency_ms": ms, "error": e.to_string()}),

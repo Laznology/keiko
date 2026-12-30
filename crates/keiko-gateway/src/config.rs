@@ -32,6 +32,8 @@ pub struct Config {
     pub openai_auth_url: String,
     /// Server Anthropic untuk login akun Claude Code.
     pub anthropic_auth_url: String,
+    /// Server cloud Zed untuk login dan request akun Zed.
+    pub zed_base_url: String,
     /// Alamat publik gateway untuk dokumen OpenAPI (`PUBLIC_GATEWAY_URL`).
     pub public_url: Option<String>,
 }
@@ -87,6 +89,7 @@ impl Config {
             proxy_secret: opt("KEIKO_PROXY_SECRET"),
             openai_auth_url: "https://auth.openai.com".into(),
             anthropic_auth_url: "https://api.anthropic.com".into(),
+            zed_base_url: var("KEIKO_ZED_BASE_URL", "https://cloud.zed.dev"),
             public_url: opt("PUBLIC_GATEWAY_URL"),
         }
     }

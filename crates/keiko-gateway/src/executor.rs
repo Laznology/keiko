@@ -13,6 +13,7 @@ use keiko_core::translate::{responses, Format};
 use crate::claude;
 use crate::codex;
 use crate::state::{AppStateInner, Connection};
+use crate::zed;
 
 pub struct Target {
     pub url: String,
@@ -151,6 +152,9 @@ pub fn build(provider: &ProviderDef, conn: Option<&Connection>, model: &str, mut
         if let Some(o) = body.as_object_mut() {
             o.remove("temperature");
         }
+    }
+    if provider.id == zed::PROVIDER {
+        return zed::build_target(provider, conn, model, body);
     }
     let mut headers = headers_for(provider, conn, &fmt, stream);
     if provider.id == codex::PROVIDER {

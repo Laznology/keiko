@@ -188,7 +188,7 @@ pub fn request_from_openai(body: Value) -> Value {
             "tool" => push_merge(
                 &mut msgs,
                 "user",
-                vec![json!({"type": "tool_result", "tool_use_id": m.get("tool_call_id").cloned().unwrap_or(json!("")), "content": text_of(&content)})],
+                vec![json!({"type": "tool_result", "tool_use_id": m.get("tool_call_id").cloned().unwrap_or(json!("")), "content": text_of(&content), "is_error": false})],
             ),
             "assistant" => {
                 let mut blocks = Vec::new();
